@@ -13,7 +13,6 @@ from __future__ import annotations
 import ast
 import os
 import re
-import tomllib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -235,10 +234,55 @@ RULES = [
 # --------------------------------------------------------------------------- the test
 
 
+def load_toml(text: str) -> dict:
+    """tomllib is 3.11+. The baseline this file writes is a small TOML subset, readable on 3.10."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        return _baseline_toml(text)
+    return tomllib.loads(text)
+
+
+def _baseline_toml(text: str) -> dict[str, dict[str, list[str]]]:
+    baseline: dict[str, list[str]] = {}
+    key: str | None = None
+    in_baseline = False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]") and "=" not in line:
+            in_baseline = line[1:-1].strip() == "baseline"
+            key = None
+            continue
+        if not in_baseline:
+            continue
+        if key is None:
+            name, _, rest = line.partition("=")
+            name = name.strip().strip('"')
+            rest = rest.strip()
+            if rest == "[":
+                key = name
+                baseline[key] = []
+                continue
+            if rest.startswith("[") and rest.endswith("]"):
+                inner = rest[1:-1].strip()
+                baseline[name] = [part.strip().strip('"') for part in inner.split(",") if part.strip()]
+                continue
+            raise ValueError(f"unsupported baseline line: {raw}")
+        if line == "]":
+            key = None
+            continue
+        baseline[key].append(line.rstrip(",").strip().strip('"'))
+    if key is not None:
+        raise ValueError("unterminated baseline array")
+    return {"baseline": baseline}
+
+
 def load_baseline() -> dict[str, list[str]]:
     if not BASELINE_FILE.exists():
         return {}
-    return tomllib.loads(BASELINE_FILE.read_text()).get("baseline", {})
+    return load_toml(BASELINE_FILE.read_text()).get("baseline", {})
 
 
 def write_baseline(found: dict[str, set[str]]) -> None:

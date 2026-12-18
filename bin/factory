@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """factory: install the kit on this machine and apply it to projects.
 
-  factory install [--force] [--dry-run]   link skills and subagents for Claude Code and Cursor
+  factory install [--force] [--dry-run]   link skills and subagents for Claude Code and Grok Build
   factory uninstall                       remove the links that point into this kit
   factory init [PATH] [--stacks a,b]      apply the kit to a project (never overwrites your files)
   factory sync [PATH] [--force]           refresh managed files and AGENTS.md blocks
@@ -373,6 +373,20 @@ def detect_python_root(project: Path) -> str:
     return "."
 
 
+def project_venv_setup(project: Path, python_root: str) -> str:
+    """Create or refresh the project venv. Packages stay inside that venv."""
+    root = project / python_root
+    prefix = "" if python_root in ("", ".") else f"cd {python_root} && "
+    if (project / "uv.lock").exists() or (root / "uv.lock").exists():
+        return f"{prefix}uv sync"
+    requirements = next((path for path in (root / "requirements.txt", project / "requirements.txt") if path.exists()), None)
+    if requirements:
+        req = Path(os.path.relpath(requirements, root)).as_posix()
+        venv = ".venv/bin/python"
+        return f"{prefix}python3 -m venv .venv && {venv} -m pip install -r {req}"
+    return ""
+
+
 def detect_commands(project: Path, python_root: str) -> dict[str, str]:
     """Commands init can propose from what the project already has: pytest and ruff, else package.json scripts."""
     root = project / python_root
@@ -387,9 +401,14 @@ def detect_commands(project: Path, python_root: str) -> dict[str, str]:
     found: dict[str, str] = {}
     if any((root / m).exists() for m in PYTHON_MARKERS):
         venv = next((v for v in (root / ".venv", project / ".venv", root / "venv") if (v / "bin/python").exists()), None)
-        # Relative to python_root: lint/test run after `cd` there, and test_files runs with that cwd.
-        python = Path(os.path.relpath(venv / "bin/python", root)).as_posix() if venv else "python"
+        # Always the project venv, never a global interpreter. Relative to python_root: lint and test
+        # run after `cd` there, and test_files runs with that cwd.
+        python = Path(os.path.relpath((venv or root / ".venv") / "bin/python", root)).as_posix()
+        setup = project_venv_setup(project, python_root)
+        if setup:
+            found["setup"] = setup
         if configured("ruff", "ruff.toml", ".ruff.toml"):
+            found["format"] = f"{prefix}{python} -m ruff format --check ."
             found["lint"] = f"{prefix}{python} -m ruff check ."
         if configured("pytest", "pytest.ini", "conftest.py"):
             found["test"] = f"{prefix}{python} -m pytest -q"
@@ -403,7 +422,7 @@ def detect_commands(project: Path, python_root: str) -> dict[str, str]:
             script = next((s for s in (key, "type-check" if key == "typecheck" else "") if s and s in scripts), None)
             if script:
                 found[key] = f"{runner} {script}"
-    steps = [found[k] for k in ("lint", "typecheck", "test") if k in found]
+    steps = [found[k] for k in ("lint", "format", "typecheck", "test") if k in found]
     if steps:
         found["check"] = " && ".join(steps[:1] + [s.removeprefix(prefix) if prefix else s for s in steps[1:]])
     return found
@@ -819,6 +838,10 @@ def fill_test_command(template: str, tests: list[str], conf: dict[str, str]) -> 
 def tests_executed(result: subprocess.CompletedProcess) -> bool:
     """True when the runner collected and ran tests. A crash or a usage error is not a failing test."""
     output = f"{result.stdout}\n{result.stderr}"
+    # pytest exits 2 when collection fails. New tests that import a symbol missing on the base
+    # are a red result, not a runner that never started.
+    if result.returncode == 2 and re.search(r"(?im)(ERROR collecting|errors? during collection|ImportError|ModuleNotFoundError)", output):
+        return True
     if result.returncode not in (0, 1):
         return False
     if re.search(r"(?im)(?:^NO TESTS RAN\b|^Ran 0 tests\b|collected 0 items|no tests ran)", output):
@@ -887,7 +910,7 @@ class Delivery:
         append_jsonl(factory_home() / "telemetry" / "events.jsonl", {"project": project_key(self.project), **data})
 
     def set_status(self, status: str, reason: str = "") -> None:
-        if status in ("needs-human", "over-budget") and self.state.get("status") not in WAITING:
+        if status in ("needs-human", "over-budget", "failed") and self.state.get("status") not in WAITING | {"failed"}:
             self.state["resume"] = self.state.get("status", "implementing")
         self.state["status"] = status
         if reason:
@@ -915,6 +938,15 @@ class Delivery:
         # FACTORY_RUN: the guard hook applies its strict rules to the unattended agents.
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "FACTORY_RUN": "1"}
         return subprocess.run(command, shell=True, cwd=cwd or self.wt, capture_output=True, text=True, timeout=timeout, env=env)
+
+    def prepare(self, root: Path) -> None:
+        """Run `setup` in a fresh worktree. `test_files` often points at a venv that git does not store."""
+        setup = self.conf.get("setup")
+        if not setup:
+            return
+        result = self.sh(setup, cwd=root)
+        if result.returncode != 0:
+            raise DeliveryError(f"setup failed: {tail(result.stdout + result.stderr, 20)}")
 
     @property
     def plan_rel(self) -> str:
@@ -1062,12 +1094,49 @@ class Delivery:
             "created": self.state.get("created") or time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
         self.save()
-        setup = self.conf.get("setup")
-        if setup:
-            result = self.sh(setup)
-            if result.returncode != 0:
-                raise DeliveryError(f"setup failed: {tail(result.stdout + result.stderr, 20)}")
+        self.prepare(self.wt)
         say(f"  [{self.name}] worktree {self.wt.relative_to(self.project)} on {branch} from {base_ref}")
+
+    def restore_worktree(self) -> None:
+        """Put the feature worktree back on its branch after `factory clean`."""
+        branch = self.state.get("branch", "")
+        if not branch or git(self.project, "rev-parse", "-q", "--verify", branch).returncode != 0:
+            raise DeliveryError(f"cannot resume {self.name}: branch {branch or '(unknown)'} is gone")
+        self.wt.parent.mkdir(parents=True, exist_ok=True)
+        added = git(self.project, "worktree", "add", "-q", str(self.wt), branch)
+        if added.returncode != 0:
+            raise DeliveryError(f"git worktree add failed: {added.stderr.strip()}")
+        self.ignore_plan()
+        saved = self.dir / "plan.md"
+        plan = self.wt / self.plan_rel
+        if saved.exists() and not plan.exists():
+            plan.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(saved, plan)
+        say(f"  [{self.name}] worktree restored on {branch}")
+
+    def reopen(self) -> None:
+        """Continue a stopped delivery on the same branch. A failure gets its attempts back."""
+        failed = self.state.get("status") == "failed"
+        if self.state.get("branch") and not self.wt.exists():
+            self.restore_worktree()
+        if self.state.get("branch") and self.wt.exists() and self.conf.get("setup"):
+            self.prepare(self.wt)
+        resume = self.state.pop("resume", "") or self.failed_stage()
+        if failed:
+            self.state["attempts"] = {}
+            self.state.pop("reason", None)
+        self.state["status"] = resume
+        self.save()
+
+    def failed_stage(self) -> str:
+        """Where a failure stopped, including a run that failed before resume was recorded."""
+        checks = self.state.get("checks", {})
+        reason = self.state.get("reason", "")
+        if "red check" in reason or (str(checks.get("gates", "")).startswith("passed") and "red" not in checks):
+            return "verifying"
+        if self.state.get("review"):
+            return "reviewing"
+        return "implementing" if self.state.get("branch") else "planning"
 
     def stage_ticket(self) -> None:
         key = self.state["ticket"]
@@ -1157,6 +1226,7 @@ class Delivery:
             git(self.project, "worktree", "remove", "--force", str(author_wt))
         git(self.project, "worktree", "add", "-q", "--detach", str(author_wt), self.state["base_sha"])
         try:
+            self.prepare(author_wt)
             prompt = render_prompt("acceptance", name=self.name, task=self.state["task"], plan=self.plan_text(),
                                    test_dir=test_dir, test_command=self.conf["test_files"])
             self.call("acceptance", "acceptance", prompt, cwd=author_wt)
@@ -1242,7 +1312,7 @@ class Delivery:
     def stage_implement(self) -> None:
         retry = self.state.get("retry_phase")
         phase = retry if retry and retry != "fixes" else pending_phase(self.plan_text())
-        feedback = self.state.pop("feedback", "")
+        feedback = self.state.get("feedback", "")
         if phase is None and not feedback:
             self.set_status("verifying")
             return
@@ -1255,6 +1325,7 @@ class Delivery:
         if attempts > int(setting(self.conf, "max_attempts")):
             self.set_status("failed", f"{key}: still failing after {attempts - 1} attempts. Last feedback: {feedback.splitlines()[0][:200] if feedback else '-'}")
             return
+        self.state.pop("feedback", None)
         self.state["attempts"][key] = attempts
         head = self.git("rev-parse", "HEAD").stdout.strip()
         prompt = render_prompt(
@@ -1431,6 +1502,7 @@ class Delivery:
             git(self.project, "worktree", "remove", "--force", str(base_wt))
         git(self.project, "worktree", "add", "-q", "--detach", str(base_wt), self.state["base_sha"])
         try:
+            self.prepare(base_wt)
             for rel_path in self.red_check_copies(tests):
                 source = self.wt / rel_path
                 if not source.exists():
@@ -1759,11 +1831,15 @@ def cmd_go(args: argparse.Namespace) -> int:
         except DeliveryError as exc:
             say(f"factory go: {exc}")
             return 1
+    elif delivery.state["status"] in ("needs-human", "over-budget", "failed"):
+        try:
+            delivery.reopen()
+        except DeliveryError as exc:
+            say(f"factory go: {exc}")
+            return 1
     elif delivery.state["status"] in FINISHED:
         say(f"{args.name} is {delivery.state['status']}. Nothing to do.")
         return 0
-    elif delivery.state["status"] in ("needs-human", "over-budget"):
-        delivery.state["status"] = delivery.state.pop("resume", "implementing")
     say(f"factory go {name}")
     return delivery.run()
 
@@ -2062,7 +2138,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="factory", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("install", help="link skills and subagents for Claude Code and Cursor")
+    p = sub.add_parser("install", help="link skills and subagents for Claude Code and Grok Build")
     p.add_argument("--force", action="store_true", help="replace symlinks that point elsewhere")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--home", default="~", help=argparse.SUPPRESS)

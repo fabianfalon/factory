@@ -1,6 +1,6 @@
 ## Factory principles
 
-This project uses the factory kit. These rules apply to every agent (Claude Code, Cursor) and every task.
+This project uses the factory kit. These rules apply to every agent (Claude Code, Grok Build) and every task.
 
 ### 0. Verify, do not guess
 

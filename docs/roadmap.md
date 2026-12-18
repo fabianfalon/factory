@@ -3,7 +3,7 @@
 ## Phase 1: base (done, 0.1.0)
 
 - Core principles, stack rules and conventions synced into projects through managed `AGENTS.md` blocks.
-- Skills and subagents for Claude Code and Cursor, installed by symlink.
+- Skills and subagents for Claude Code and Grok Build, installed by symlink.
 - `commit-msg` and `pre-push` hooks, shell guard for both agents, attribution off.
 - `factory init | sync | check | install | uninstall`.
 
@@ -33,7 +33,7 @@ Pending from phase 2:
 
 Pending from phase 3:
 
-- Verify the Cursor runner (needs the `agent` CLI).
+- Verify the Grok Build runner (needs the `grok` CLI).
 - Queue several features with dependencies and run them in parallel (`factory queue`).
 
 ## Phase 4: trust (done, 0.4.0)
@@ -138,7 +138,7 @@ and spend up to the budget you set.
 
 ## Also
 
-- Verify the Cursor runner end to end.
+- Verify the Grok Build runner end to end.
 
 ## Later
 

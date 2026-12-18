@@ -1,12 +1,12 @@
 # factory
 
-<div align="center"><img alt="Version" src="https://img.shields.io/badge/version-0.7.1-blue"><img alt="Python" src="https://img.shields.io/badge/python-3.10%2B%20stdlib%20only-3776AB?logo=python&logoColor=white"><img alt="Tests" src="https://img.shields.io/badge/tests-76%20passing-brightgreen"><img alt="Agents" src="https://img.shields.io/badge/agents-Claude%20Code%20%7C%20Cursor-8A2BE2"><img alt="License" src="https://img.shields.io/badge/license-MIT-green"></div>
+<div align="center"><img alt="Version" src="https://img.shields.io/badge/version-0.7.1-blue"><img alt="Python" src="https://img.shields.io/badge/python-3.10%2B%20stdlib%20only-3776AB?logo=python&logoColor=white"><img alt="Tests" src="https://img.shields.io/badge/tests-83%20passing-brightgreen"><img alt="Agents" src="https://img.shields.io/badge/agents-Claude%20Code%20%7C%20Grok%20Build-8A2BE2"><img alt="License" src="https://img.shields.io/badge/license-MIT-green"></div>
 
 <p align="center">
 🇺🇸 <a href="./README.md">English</a> | 🇪🇸 <a href="./README.es.md">Español</a>
 </p>
 
-**factory** is my personal software factory for working with AI agents such as Claude Code and Cursor. You install
+**factory** is my personal software factory for working with AI agents such as Claude Code and Grok Build. You install
 it once and apply it to any project, new or existing, so that agents follow my conventions and what they deliver
 arrives already checked. There are two ways to use it: as support while you code with the agent yourself, or by
 handing it a whole task so it works alone and gives you back a pull request ready for review.
@@ -45,7 +45,7 @@ skip:
   enforced.
 - **Some barriers cannot be turned off by the agent.** Git hooks reject badly written commits or commits with AI
   attribution, and a guard blocks dangerous commands such as `git push --force` or `git reset --hard`, in both
-  Claude Code and Cursor.
+  Claude Code and Grok Build.
 - **The factory does not take the agent's word for it: it checks for itself.** When it works alone, it runs the
   checks, verifies that the new tests really prove something, and asks another model to review the change before
   opening the PR.
@@ -61,10 +61,10 @@ From your project's folder you run `factory init` with the stacks it uses (for e
 PostgreSQL). The factory adds to the repo everything the agents need, and never overwrites your files:
 
 - an `AGENTS.md` with the working principles, the rules of your stack and the project commands. Claude Code reads it
-  through `CLAUDE.md` and Cursor reads it directly, so both agents get the same instructions;
+  through `CLAUDE.md` and Grok Build reads it directly, so both agents get the same instructions;
 - the convention docs for your stacks, in `docs/conventions/`;
 - the rules that run: a shared ruff configuration and architecture tests;
-- the git hooks and the command guard, plus the Claude Code and Cursor settings that turn them on;
+- the git hooks and the command guard, plus the Claude Code and Grok Build settings that turn them on;
 - a `factory.conf` where you say how your project's checks run (lint, tests and so on).
 
 If the project already exists and has code that breaks a rule, you do not have to fix everything at once: today's
@@ -197,7 +197,7 @@ The factory accepts nothing it has not checked itself, and it also sets limits s
 
 You need Python 3.10 or later (the factory uses only the standard library, so there are no dependencies to
 install) and `git`. For it to work alone you also need `gh`, the GitHub CLI, and the CLI of at least one agent:
-`claude`, or `agent` for Cursor, which is supported but not verified yet.
+`claude`, or `grok` for Grok Build. `agent` still starts the same Grok Build CLI.
 
 The agent sandbox (`sandbox = on`) is optional. macOS has it built in, so there is nothing to install. Linux needs
 `bubblewrap` and `socat` (`sudo apt-get install bubblewrap socat`). Native Windows has no sandbox; under WSL2 follow
@@ -238,7 +238,7 @@ factory check --run
 When it is ready, commit it to `dev`. That way the hooks and the guard apply to everyone working on the repo,
 including the agents of `factory go`.
 
-If you also want the skills and subagents available in any Claude Code or Cursor session, you can link them with
+If you also want the skills and subagents available in any Claude Code or Grok Build session, you can link them with
 `factory install`. It is optional:
 
 ```bash
@@ -265,7 +265,7 @@ This part is for looking things up: the commands, the files the factory adds, th
 | `factory check [PATH] [--run]` | Check the setup (and run the project's check command). |
 | `factory prose [PATH]` | Tokens the agent instructions cost per session, against `prose_budget`. |
 | `factory go --ticket KEY` / `--issue N` | Deliver a Jira ticket or a GitHub issue headless. |
-| `factory go NAME --prompt "..."` | Deliver a written task. `--task-file` instead of `--prompt`; no flags to resume. |
+| `factory go NAME --prompt "..."` | Deliver a written task. `--task-file` instead of `--prompt`; no flags to resume, including after `failed`. |
 | `factory demo [DIR]` | The whole flow on a toy project with scripted agents (no tokens). |
 | `factory approve NAME [--run]` | Approve a plan waiting in `plan-review`. |
 | `factory status` | Every delivery, its state, cost and minutes. |
@@ -274,14 +274,14 @@ This part is for looking things up: the commands, the files the factory adds, th
 | `factory stats [--all] [--days N]` | First-pass rate, acceptance, cost and minutes per delivery. |
 | `factory trust` | Has this project earned automerge into the integration branch? |
 | `factory runners` | The resolved agent commands for each role. |
-| `factory install [--dry-run] [--force]` / `uninstall` | Link or unlink skills and subagents for Claude Code and Cursor. |
+| `factory install [--dry-run] [--force]` / `uninstall` | Link or unlink skills and subagents for Claude Code and Grok Build. |
 
 ### What `init` adds
 
 | Path | Owner | What |
 |---|---|---|
 | `AGENTS.md` | blocks: kit · Project notes: you | core principles, stack rules, project commands, conventions index |
-| `CLAUDE.md` | you | `@AGENTS.md` (Cursor reads `AGENTS.md` directly) |
+| `CLAUDE.md` | you | `@AGENTS.md` (Grok Build reads `AGENTS.md` directly) |
 | `factory.conf` | you | stacks, branches, commands, delivery settings |
 | `docs/conventions/` | kit | convention docs for the selected stacks |
 | `.githooks/commit-msg` | kit | Conventional Commits, rejects AI attribution trailers |
@@ -338,7 +338,7 @@ Adopting the rules in an existing project: `ruff check . --add-noqa` and
 | `security-audit` | bandit, dependency audit, hardcoded secrets |
 | `factory-go` | deliver a ticket or issue with the factory and report the PR |
 
-Subagents: `architect` (Opus), `code-review` (Sonnet), `run-checks` (Haiku). In Cursor they inherit the model, and
+Subagents: `architect` (Opus), `code-review` (Sonnet), `run-checks` (Haiku). In Grok Build they inherit the model, and
 the read-only ones run with `readonly: true`.
 
 ### Configuration
@@ -377,7 +377,7 @@ Runner commands live in `runners.conf`. Override them in `~/.factory/runners.con
 
 ## Roadmap
 
-- [x] Base: managed `AGENTS.md`, skills and subagents for Claude Code and Cursor, hooks and shell guard (0.1.0)
+- [x] Base: managed `AGENTS.md`, skills and subagents for Claude Code and Grok Build, hooks and shell guard (0.1.0)
 - [x] Deterministic conventions: shared ruff config, architecture tests, shrink-only baselines (0.2.0)
 - [x] Headless delivery: `factory go` from task to pull request (0.3.0)
 - [x] Trust: sealed acceptance, budgets, delivery stats and a trust gate for automerge into `dev` (0.4.0)
@@ -394,7 +394,7 @@ Runner commands live in `runners.conf`. Override them in `~/.factory/runners.con
       runs a queue of deliveries in parallel with dependencies, and shows a dashboard to follow them and approve
       plans
 - [ ] Security of the server: defense in depth, least-privilege tokens, no inbound ports (details in the roadmap)
-- [ ] Verify the Cursor runner end to end
+- [ ] Verify the Grok Build runner end to end
 - [ ] Shared ESLint config for the frontend and a Django-DDD stack
 - [ ] Codex support
 

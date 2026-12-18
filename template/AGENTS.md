@@ -1,6 +1,6 @@
 # AGENTS.md
 
-> Operating manual for AI agents on this project (Claude Code reads it through `CLAUDE.md`, Cursor reads it directly).
+> Operating manual for AI agents on this project (Claude Code reads it through `CLAUDE.md`, Grok Build reads it directly).
 > Blocks between `factory:` markers are rewritten by `factory sync`. Edit only under "Project notes".
 
 <!-- factory:core:start -->

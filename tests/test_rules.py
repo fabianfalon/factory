@@ -114,6 +114,16 @@ class RuffConfig(unittest.TestCase):
             write(tmp, rel, text)
         return subprocess.run([PY, "-m", "ruff", "check", "--no-cache", "."], cwd=tmp, capture_output=True, text=True)
 
+    def test_convention_docs_are_left_out_of_format_check(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        shutil.copy(KIT / "template/ruff.factory.toml", tmp / "ruff.factory.toml")
+        write(tmp, "ruff.toml", 'extend = "ruff.factory.toml"\nline-length = 100\n')
+        write(tmp, "docs/conventions/example.md", "```python\nimport os\ndef f():\n    return os.name\n```\n")
+        write(tmp, "app.py", "value = 1\n")
+        result = subprocess.run([PY, "-m", "ruff", "format", "--check", "--no-cache", "."], cwd=tmp, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_managed_rules_file_ignores_the_project_ruff_config(self) -> None:
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)

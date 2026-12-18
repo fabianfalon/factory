@@ -400,7 +400,7 @@ Los comandos de los runners están en `runners.conf`. Se sobrescriben en `~/.fac
       seguirlas y aprobar planes
 - [ ] Seguridad del servidor: defensa en profundidad, tokens con el mínimo permiso y ningún puerto abierto (detalles
       en la hoja de ruta)
-- [ ] Verificar de punta a punta el runner de Grok Build
+- [x] Verificar de punta a punta el runner de Grok Build
 - [ ] Config de ESLint compartida para el frontend y un stack Django-DDD
 - [ ] Soporte para Codex
 

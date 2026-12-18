@@ -394,7 +394,7 @@ Runner commands live in `runners.conf`. Override them in `~/.factory/runners.con
       runs a queue of deliveries in parallel with dependencies, and shows a dashboard to follow them and approve
       plans
 - [ ] Security of the server: defense in depth, least-privilege tokens, no inbound ports (details in the roadmap)
-- [ ] Verify the Grok Build runner end to end
+- [x] Verify the Grok Build runner end to end
 - [ ] Shared ESLint config for the frontend and a Django-DDD stack
 - [ ] Codex support
 

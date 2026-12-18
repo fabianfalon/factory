@@ -175,6 +175,7 @@ class Project(Tmp):
         self.assertTrue(os.access(project / ".githooks/commit-msg", os.X_OK))
         agents = (project / "AGENTS.md").read_text()
         self.assertIn("## Factory principles", agents)
+        self.assertIn("Grok Build reads it directly", agents)
         self.assertIn("### Django", agents)
         self.assertNotIn("### Vue", agents)
         self.assertIn("`docs/conventions/backend/django-app-structure.md`", agents)
@@ -232,7 +233,8 @@ class Project(Tmp):
         conf = (project / "factory.conf").read_text()
         self.assertIn("lint = cd backend && .venv/bin/python -m ruff check .", conf)
         self.assertIn("test = cd backend && .venv/bin/python -m pytest -q", conf)
-        self.assertIn("check = cd backend && .venv/bin/python -m ruff check . && .venv/bin/python -m pytest -q", conf)
+        self.assertIn("format = cd backend && .venv/bin/python -m ruff format --check .", conf)
+        self.assertIn("check = cd backend && .venv/bin/python -m ruff check . && .venv/bin/python -m ruff format --check . && .venv/bin/python -m pytest -q", conf)
         self.assertIn("test_files = .venv/bin/python -m pytest -q {files}", conf)
         self.assertNotIn(str(project.resolve()), conf)
         self.assertNotIn("/private/", conf)
@@ -249,6 +251,28 @@ class Project(Tmp):
         conf = (project / "factory.conf").read_text()
         self.assertIn("lint = cd backend && ../.venv/bin/python -m ruff check .", conf)
         self.assertIn("test_files = ../.venv/bin/python -m pytest -q {files}", conf)
+
+    def test_init_uses_the_project_venv_before_it_exists(self) -> None:
+        project = self.tmp / "app"
+        project.mkdir()
+        (project / "pyproject.toml").write_text("[tool.ruff]\nline-length = 100\n[tool.pytest.ini_options]\n")
+        (project / "uv.lock").write_text("")
+        self.assertEqual(factory("init", str(project), "--git-init", "--stacks", "python").returncode, 0)
+        conf = (project / "factory.conf").read_text()
+        self.assertIn("lint = .venv/bin/python -m ruff check .", conf)
+        self.assertIn("test_files = .venv/bin/python -m pytest -q {files}", conf)
+        self.assertIn("setup = uv sync", conf)
+        self.assertNotIn("lint = python ", conf)
+
+    def test_init_installs_requirements_into_the_project_venv(self) -> None:
+        project = self.tmp / "app"
+        project.mkdir()
+        (project / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+        (project / "requirements.txt").write_text("pytest\n")
+        self.assertEqual(factory("init", str(project), "--git-init", "--stacks", "python").returncode, 0)
+        conf = (project / "factory.conf").read_text()
+        self.assertIn("setup = python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt", conf)
+        self.assertIn("test = .venv/bin/python -m pytest -q", conf)
 
     def test_init_proposes_package_json_scripts(self) -> None:
         project = self.tmp / "web"

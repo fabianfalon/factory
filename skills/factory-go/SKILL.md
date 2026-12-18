@@ -31,7 +31,7 @@ Wait for the background command to finish (do not poll in a loop). Then run `fac
 | `plan-review` | Show the plan (`.factory/runs/<name>/plan.md`) and the risk reason, and ask the user to approve. Only after a yes: `factory approve <name> --run` in the background. |
 | `needs-human` | Show the reason. For an unclear ticket, list the questions to answer in the ticket; after the user fixes it, `factory go <name>` resumes. |
 | `over-budget` | Show which budget, and ask whether to raise it in `factory.conf` before resuming with `factory go <name>`. |
-| `failed` | Show the reason and the last log in `.factory/runs/<name>/`. Do not fix the code yourself unless the user asks. |
+| `failed` | Show the reason and the last log in `.factory/runs/<name>/`. After the cause is fixed, `factory go <name>` resumes the same branch. Do not fix the code yourself unless the user asks. |
 
 ## Never
 

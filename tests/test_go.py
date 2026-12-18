@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -553,6 +554,63 @@ class Automation(Confidence):
         self.assertEqual(state["status"], "failed")
         self.assertIn("could not run the tests", state.get("reason", ""))
         self.assertNotIn("passed", state.get("checks", {}).get("red", ""))
+
+    def test_red_check_treats_a_collection_error_as_red(self) -> None:
+        self.conf(test_files=(
+            "python3 -c 'import sys; print(\"ERROR collecting tests/test_calc.py\"); "
+            "print(\"ImportError: cannot import name add\"); sys.exit(2)'"
+        ))
+        result = self.factory("go", "calculator", "--prompt", "Add a calculator.")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.state("calculator")["status"], "pr-open")
+        self.assertIn("passed", self.state("calculator")["checks"]["red"])
+
+    def test_failed_delivery_resumes_on_the_same_branch(self) -> None:
+        self.conf(test_files="python3 -c 'import sys; sys.exit(2)'")
+        failed = self.factory("go", "calculator", "--prompt", "Add a calculator.")
+        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+        self.assertEqual(self.state("calculator")["status"], "failed")
+        self.assertEqual(self.state("calculator")["resume"], "verifying")
+        self.factory("clean", "calculator")
+        self.assertFalse((self.project / ".factory/worktrees/calculator").exists())
+        self.conf(test_files="python3 -m unittest -q {files}")
+        resumed = self.factory("go", "calculator")
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertNotIn("already exists", resumed.stdout)
+        self.assertNotIn("Nothing to do", resumed.stdout)
+        self.assertEqual(self.state("calculator")["status"], "pr-open")
+        self.assertIn("feat/calculator", self.git("branch", "--list", "feat/calculator"))
+        self.assertIn("passed", self.state("calculator")["checks"]["red"])
+
+    def use_untracked_interpreter(self) -> None:
+        ignore = self.project / ".gitignore"
+        ignore.write_text((ignore.read_text() if ignore.exists() else "") + "\n.toolchain/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-q", "-m", "chore: ignore the test toolchain")
+        self.git("push", "-q", "origin", "dev")
+        python = shlex.quote(sys.executable)
+        self.conf(
+            setup=(
+                "mkdir -p .toolchain && "
+                f"printf '#!/bin/sh\\nexec {python} \"$@\"\\n' > .toolchain/python && "
+                "chmod +x .toolchain/python"
+            ),
+            test_files=".toolchain/python -m unittest -q {files}",
+            check=".toolchain/python -m unittest discover -s tests -t . -q",
+        )
+
+    def test_red_check_runs_setup_in_the_base_worktree(self) -> None:
+        self.use_untracked_interpreter()
+        result = self.factory("go", "calculator", "--prompt", "Add a calculator with add and multiply.")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.state("calculator")["status"], "pr-open")
+        self.assertIn("passed", self.state("calculator")["checks"]["red"])
+
+    def test_acceptance_runs_setup_in_the_author_worktree(self) -> None:
+        self.use_untracked_interpreter()
+        result = self.factory("go", "calculator", "--prompt", CRITERIA, FAKE_ACCEPT="vacuous")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("discarded", self.state("calculator")["checks"]["acceptance"])
 
     def test_demo_runs_the_whole_flow(self) -> None:
         demo = self.tmp / "demo"

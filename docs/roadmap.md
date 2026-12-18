@@ -3,7 +3,7 @@
 ## Phase 1: base (done, 0.1.0)
 
 - Core principles, stack rules and conventions synced into projects through managed `AGENTS.md` blocks.
-- Skills and subagents for Claude Code and Cursor, installed by symlink.
+- Skills and subagents for Claude Code and Grok Build, installed by symlink.
 - `commit-msg` and `pre-push` hooks, shell guard for both agents, attribution off.
 - `factory init | sync | check | install | uninstall`.
 
@@ -30,10 +30,10 @@ Pending from phase 2:
   implementer; a failing phase is retried as the same phase.
 - Shared board between parallel deliveries, overlaps in PR bodies.
 - 12 end-to-end scenarios with scripted agents and a fake `gh` (`tests/test_go.py`).
+- The Grok Build runner verified end to end with a real `factory go` delivery.
 
 Pending from phase 3:
 
-- Verify the Cursor runner (needs the `agent` CLI).
 - Queue several features with dependencies and run them in parallel (`factory queue`).
 
 ## Phase 4: trust (done, 0.4.0)
@@ -135,10 +135,6 @@ Defense in depth, so that no single failure (the VPN, a token, the agent itself)
 
 Worst case with a token or an agent compromised: pull requests on your repositories, which never merge without you,
 and spend up to the budget you set.
-
-## Also
-
-- Verify the Cursor runner end to end.
 
 ## Later
 

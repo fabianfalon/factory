@@ -1,0 +1,2155 @@
+#!/usr/bin/env python3
+"""factory: install the kit on this machine and apply it to projects.
+
+  factory install [--force] [--dry-run]   link skills and subagents for Claude Code and Cursor
+  factory uninstall                       remove the links that point into this kit
+  factory init [PATH] [--stacks a,b]      apply the kit to a project (never overwrites your files)
+  factory sync [PATH] [--force]           refresh managed files and AGENTS.md blocks
+  factory check [PATH] [--run]            check the project setup (and run its check command)
+  factory prose [PATH]                    tokens the agent instructions cost per session
+  factory go NAME --prompt "..."          deliver a feature headless: plan, implement, verify, review, PR
+  factory go --ticket KEY | --issue N      the same from a Jira ticket or a GitHub issue
+  factory demo [DIR]                      try the whole flow on a toy project with scripted agents (no tokens)
+  factory approve NAME [--run]            approve a plan waiting for you
+  factory status | clean NAME | runners
+  factory acceptance list|show|drop       sealed acceptance suites
+  factory trust | stats [--all]           trust gate and delivery statistics
+  factory version
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows: no lock, the rest works
+    fcntl = None  # type: ignore[assignment]
+
+MIN_PYTHON = (3, 10)
+KIT = Path(__file__).resolve().parent.parent
+TEMPLATE = KIT / "template"
+VERSION = (KIT / "VERSION").read_text().strip()
+
+
+def require_python() -> None:
+    if sys.version_info < MIN_PYTHON:
+        found = ".".join(str(part) for part in sys.version_info[:3])
+        raise SystemExit(f"factory needs Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} or later (found {found})")
+
+STACKS: dict[str, list[str]] = {
+    "python": ["testing/pytest-conventions.md", "testing/tdd-process.md"],
+    "django": [
+        "backend/django-app-structure.md",
+        "backend/api-design.md",
+        "database/naming-conventions.md",
+        "database/migration-conventions.md",
+    ],
+    "fastapi": ["backend/fastapi-ddd-structure.md", "backend/api-design.md"],
+    "postgres": ["database/naming-conventions.md", "database/migration-conventions.md"],
+    "vue": ["frontend/vue-best-practices.md", "frontend/vue-router-guards.md"],
+}
+ALWAYS = ["documentation-standard.md", "workflow/conventional-commits.md", "security/owasp-top10.md"]
+STACK_RULES = {
+    "python": ["python"],
+    "django": ["django", "api", "postgres"],
+    "fastapi": ["fastapi", "api"],
+    "postgres": ["postgres"],
+    "vue": ["vue"],
+}
+
+# Files the kit owns in a project: refreshed by sync unless you changed them.
+MANAGED = [
+    ".githooks/commit-msg",
+    ".githooks/pre-push",
+    ".factory/hooks/guard-shell.py",
+    "ruff.factory.toml",
+    ".factory/.gitignore",
+]
+PYTHON_STACKS = {"python", "django", "fastapi"}
+ARCH_TEST = "tests/architecture/test_factory_rules.py"
+# Files created once by init and then owned by you.
+SEEDED = [
+    "factory.conf",
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".github/pull_request_template.md",
+]
+EXECUTABLE = {".githooks/commit-msg", ".githooks/pre-push", ".factory/hooks/guard-shell.py"}
+COMMAND_KEYS = ["setup", "dev", "check", "format", "lint", "typecheck", "arch_check", "test", "e2e"]
+BLOCKS = ["core", "stack", "commands", "conventions"]
+GUARD_CLAUDE = 'python3 "$CLAUDE_PROJECT_DIR/.factory/hooks/guard-shell.py" claude'
+GUARD_CURSOR = "python3 .factory/hooks/guard-shell.py cursor"
+CONVENTIONS_DIR = "docs/conventions"
+
+
+# "Nothing", "None.", "Nothing was left unrun": the agent saying the section is empty.
+NOTHING_UNVERIFIED = re.compile(r"^(nothing|none|n/?a|-)\b[^.]*\.?$|^all (checks|tests)\b", re.I)
+
+
+def shorten(text: str, limit: int) -> str:
+    """Cut at a word boundary, never in the middle of a word."""
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0].rstrip(",;:")
+
+
+def say(msg: str) -> None:
+    print(msg, flush=True)  # progress must show up live, also when the output goes to a file
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+# --------------------------------------------------------------------------- config
+
+
+def read_conf(project: Path) -> dict[str, str]:
+    conf: dict[str, str] = {}
+    path = project / "factory.conf"
+    if not path.exists():
+        return conf
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        conf[key.strip()] = value.strip()
+    return conf
+
+
+def set_conf_value(text: str, key: str, value: str) -> str:
+    pattern = re.compile(rf"^{re.escape(key)}\s*=.*$", re.MULTILINE)
+    return pattern.sub(f"{key} = {value}", text, count=1)
+
+
+def stacks_of(conf: dict[str, str]) -> list[str]:
+    stacks = [s.strip() for s in conf.get("stacks", "").split(",") if s.strip()]
+    unknown = [s for s in stacks if s not in STACKS]
+    if unknown:
+        say(f"warning: unknown stacks ignored: {', '.join(unknown)} (known: {', '.join(STACKS)})")
+    return [s for s in stacks if s in STACKS]
+
+
+def python_path(conf: dict[str, str], rel: str) -> str:
+    root = conf.get("python_root", "").strip().strip("/")
+    return f"{root}/{rel}" if root and root != "." else rel
+
+
+def conventions_for(stacks: list[str]) -> list[str]:
+    files: list[str] = []
+    for name in ALWAYS + [f for s in stacks for f in STACKS[s]]:
+        if name not in files:
+            files.append(name)
+    return files
+
+
+# --------------------------------------------------------------------------- manifest
+
+
+def load_manifest(project: Path) -> dict:
+    path = project / ".factory" / "manifest.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    return {"version": None, "files": {}}
+
+
+def save_manifest(project: Path, manifest: dict) -> None:
+    path = project / ".factory" / "manifest.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+
+def write_managed(project: Path, rel: str, data: bytes, manifest: dict, force: bool) -> str:
+    """Write a kit-owned file unless the user changed it since the kit last wrote it."""
+    target = project / rel
+    new_hash = sha(data)
+    if target.exists():
+        current = sha(target.read_bytes())
+        if current == new_hash:
+            manifest["files"][rel] = new_hash
+            return "same"
+        recorded = manifest["files"].get(rel)
+        if current != recorded and not force:
+            return "modified"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    if rel in EXECUTABLE:
+        target.chmod(0o755)
+    manifest["files"][rel] = new_hash
+    return "written"
+
+
+# --------------------------------------------------------------------------- AGENTS.md
+
+
+def render_block(name: str, conf: dict[str, str], stacks: list[str]) -> str:
+    if name == "core":
+        return (KIT / "core" / "core.md").read_text().strip()
+    if name == "stack":
+        rules: list[str] = []
+        for s in stacks:
+            for r in STACK_RULES[s]:
+                if r not in rules:
+                    rules.append(r)
+        if not rules:
+            return "## Stack rules\n\nNo stack selected in `factory.conf`."
+        parts = [(KIT / "core" / "stacks" / f"{r}.md").read_text().strip() for r in rules]
+        return "## Stack rules\n\n" + "\n\n".join(parts)
+    if name == "commands":
+        lines = ["## Project commands", "", "Run from the project root. Empty means not available: never invent one.", ""]
+        lines.append(f"- Main branch: `{conf.get('main_branch', 'main') or 'main'}`")
+        integration = conf.get("integration_branch", "")
+        lines.append(f"- Integration branch: `{integration}`" if integration else "- Integration branch: none (PRs target the main branch)")
+        for key in COMMAND_KEYS:
+            value = conf.get(key, "")
+            lines.append(f"- {key}: `{value}`" if value else f"- {key}: (not set)")
+        return "\n".join(lines)
+    if name == "conventions":
+        lines = [
+            "## Conventions",
+            "",
+            f"Convention docs live in `{CONVENTIONS_DIR}/`. Read only the ones the task touches, when it touches them:",
+            "",
+        ]
+        for rel in conventions_for(stacks):
+            lines.append(f"- `{CONVENTIONS_DIR}/{rel}`")
+        lines += ["", "Project-specific conventions are listed under Project notes."]
+        return "\n".join(lines)
+    raise ValueError(name)
+
+
+def render_agents(project: Path, conf: dict[str, str]) -> bool:
+    path = project / "AGENTS.md"
+    if not path.exists():
+        return False
+    text = path.read_text()
+    stacks = stacks_of(conf)
+    for name in BLOCKS:
+        start, end = f"<!-- factory:{name}:start -->", f"<!-- factory:{name}:end -->"
+        content = f"{start}\n{render_block(name, conf, stacks)}\n{end}"
+        pattern = re.compile(re.escape(start) + r".*?" + re.escape(end), re.DOTALL)
+        if pattern.search(text):
+            text = pattern.sub(lambda _: content, text, count=1)
+        else:
+            marker = "## Project notes"
+            text = text.replace(marker, f"{content}\n\n{marker}", 1) if marker in text else f"{text.rstrip()}\n\n{content}\n"
+    changed = text != path.read_text()
+    path.write_text(text)
+    return changed
+
+
+# --------------------------------------------------------------------------- agent settings (merged, never replaced)
+
+
+def merge_claude_settings(project: Path) -> str:
+    path = project / ".claude" / "settings.json"
+    template = json.loads((TEMPLATE / ".claude" / "settings.json").read_text())
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(template, indent=2) + "\n")
+        return "written"
+    data = json.loads(path.read_text())
+    before = json.dumps(data, sort_keys=True)
+    data["attribution"] = template["attribution"]
+    deny = data.setdefault("permissions", {}).setdefault("deny", [])
+    for rule in template["permissions"]["deny"]:
+        if rule not in deny:
+            deny.append(rule)
+    pre = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    if not any(h.get("command") == GUARD_CLAUDE for entry in pre for h in entry.get("hooks", [])):
+        pre.append(template["hooks"]["PreToolUse"][0])
+    path.write_text(json.dumps(data, indent=2) + "\n")
+    return "merged" if json.dumps(data, sort_keys=True) != before else "same"
+
+
+def merge_cursor_hooks(project: Path) -> str:
+    path = project / ".cursor" / "hooks.json"
+    template = json.loads((TEMPLATE / ".cursor" / "hooks.json").read_text())
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(template, indent=2) + "\n")
+        return "written"
+    data = json.loads(path.read_text())
+    data.setdefault("version", 1)
+    hooks = data.setdefault("hooks", {}).setdefault("beforeShellExecution", [])
+    if any(h.get("command") == GUARD_CURSOR for h in hooks):
+        return "same"
+    hooks.append({"command": GUARD_CURSOR})
+    path.write_text(json.dumps(data, indent=2) + "\n")
+    return "merged"
+
+
+# --------------------------------------------------------------------------- git
+
+
+def git(project: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(project), *args], capture_output=True, text=True)
+
+
+def is_git_repo(project: Path) -> bool:
+    return git(project, "rev-parse", "--git-dir").returncode == 0
+
+
+# --------------------------------------------------------------------------- commands
+
+
+def desired_files(conf: dict[str, str]) -> dict[str, Path]:
+    """Every kit-owned file this project should have: destination → source in the kit."""
+    files = {rel: TEMPLATE / rel for rel in MANAGED}
+    if PYTHON_STACKS & set(stacks_of(conf)):
+        files[python_path(conf, ARCH_TEST)] = TEMPLATE / ARCH_TEST
+    for rel in conventions_for(stacks_of(conf)):
+        files[f"{CONVENTIONS_DIR}/{rel}"] = KIT / "conventions" / rel
+    return files
+
+
+def retire_managed(project: Path, rel: str, manifest: dict) -> str:
+    """A file the kit wrote before but no longer manages: delete it unless you changed it."""
+    recorded = manifest["files"].pop(rel)
+    target = project / rel
+    if not target.exists():
+        return "gone"
+    if sha(target.read_bytes()) == recorded:
+        target.unlink()
+        return "removed"
+    return "orphan"
+
+
+def apply(project: Path, force: bool) -> int:
+    conf = read_conf(project)
+    manifest = load_manifest(project)
+    report: list[str] = []
+
+    wanted = desired_files(conf)
+    for dest, source in wanted.items():
+        report.append(f"{write_managed(project, dest, source.read_bytes(), manifest, force):8} {dest}")
+    for rel in sorted(set(manifest["files"]) - set(wanted)):
+        report.append(f"{retire_managed(project, rel, manifest):8} {rel}")
+
+    report.append(f"{merge_claude_settings(project):8} .claude/settings.json")
+    report.append(f"{merge_cursor_hooks(project):8} .cursor/hooks.json")
+    if render_agents(project, conf):
+        report.append("rendered AGENTS.md")
+
+    if is_git_repo(project):
+        if git(project, "config", "--get", "core.hooksPath").stdout.strip() != ".githooks":
+            git(project, "config", "core.hooksPath", ".githooks")
+            report.append("set      git core.hooksPath = .githooks")
+    else:
+        report.append("skipped  git hooks: not a git repository (run `git init`, then `factory sync`)")
+
+    manifest["version"] = VERSION
+    save_manifest(project, manifest)
+    for line in report:
+        if not line.startswith(("same", "gone")):
+            say(f"  {line}")
+    if any(l.startswith("modified") for l in report):
+        say("\nSome managed files were changed locally and were left as they are. Use --force to replace them.")
+    if any(l.startswith("orphan") for l in report):
+        say("\nThe kit no longer manages the orphan files and you changed them: they are yours now, keep or delete them.")
+    return 0
+
+
+PYTHON_MARKERS = ("pyproject.toml", "ruff.toml", "manage.py", "setup.cfg", "requirements.txt")
+
+
+def detect_python_root(project: Path) -> str:
+    """`.` when the project root holds the Python code, else the first known subfolder that does."""
+    if any((project / m).exists() for m in PYTHON_MARKERS):
+        return "."
+    for folder in ("backend", "server", "api", "app"):
+        if any((project / folder / m).exists() for m in PYTHON_MARKERS):
+            return folder
+    return "."
+
+
+def detect_commands(project: Path, python_root: str) -> dict[str, str]:
+    """Commands init can propose from what the project already has: pytest and ruff, else package.json scripts."""
+    root = project / python_root
+    prefix = "" if python_root in ("", ".") else f"cd {python_root} && "
+
+    def configured(section: str, *files: str) -> bool:
+        if any((root / f).exists() for f in files):
+            return True
+        return any(section in (root / f).read_text(errors="ignore")
+                   for f in ("pyproject.toml", "setup.cfg") if (root / f).exists())
+
+    found: dict[str, str] = {}
+    if any((root / m).exists() for m in PYTHON_MARKERS):
+        venv = next((v for v in (root / ".venv", project / ".venv", root / "venv") if (v / "bin/python").exists()), None)
+        # Relative to python_root: lint/test run after `cd` there, and test_files runs with that cwd.
+        python = Path(os.path.relpath(venv / "bin/python", root)).as_posix() if venv else "python"
+        if configured("ruff", "ruff.toml", ".ruff.toml"):
+            found["lint"] = f"{prefix}{python} -m ruff check ."
+        if configured("pytest", "pytest.ini", "conftest.py"):
+            found["test"] = f"{prefix}{python} -m pytest -q"
+            found["test_files"] = f"{python} -m pytest -q {{files}}"
+        elif (root / "manage.py").exists():
+            found["test"] = f"{prefix}{python} manage.py test"
+    elif (project / "package.json").exists():
+        scripts = json.loads((project / "package.json").read_text()).get("scripts", {})
+        runner = "pnpm" if (project / "pnpm-lock.yaml").exists() else "yarn" if (project / "yarn.lock").exists() else "npm run"
+        for key in ("lint", "typecheck", "test"):
+            script = next((s for s in (key, "type-check" if key == "typecheck" else "") if s and s in scripts), None)
+            if script:
+                found[key] = f"{runner} {script}"
+    steps = [found[k] for k in ("lint", "typecheck", "test") if k in found]
+    if steps:
+        found["check"] = " && ".join(steps[:1] + [s.removeprefix(prefix) if prefix else s for s in steps[1:]])
+    return found
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    project = Path(args.path).resolve()
+    project.mkdir(parents=True, exist_ok=True)
+    if args.git_init and not is_git_repo(project):
+        subprocess.run(["git", "init", "-q", "-b", "main", str(project)], check=True)
+    say(f"factory {VERSION} → {project}")
+    for rel in SEEDED:
+        target = project / rel
+        if target.exists():
+            if rel == "CLAUDE.md" and "@AGENTS.md" not in target.read_text():
+                target.write_text("@AGENTS.md\n\n" + target.read_text())
+                say(f"  linked   {rel} (added @AGENTS.md at the top)")
+            else:
+                say(f"  kept     {rel} (exists)")
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        data = (TEMPLATE / rel).read_text()
+        if rel == "factory.conf":
+            data = set_conf_value(data, "name", args.name or project.name)
+            if args.stacks:
+                data = set_conf_value(data, "stacks", args.stacks)
+            python_root = args.python_root or detect_python_root(project)
+            data = set_conf_value(data, "python_root", python_root)
+            proposed = detect_commands(project, python_root)
+            for key, value in proposed.items():
+                data = set_conf_value(data, key, value)
+        target.write_text(data)
+        say(f"  created  {rel}")
+        if rel == "factory.conf" and proposed:
+            for key, value in proposed.items():
+                say(f"           {key} = {value}")
+            say("           (proposed from the project: check them, and point python at the project's environment)")
+    apply(project, force=False)
+    say("\nNext: check the commands in factory.conf, then run `factory sync` and `factory check --run`.")
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    project = Path(args.path).resolve()
+    if not (project / "factory.conf").exists():
+        say(f"{project} has no factory.conf. Run `factory init` first.")
+        return 1
+    say(f"factory {VERSION} sync → {project}")
+    return apply(project, force=args.force)
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    project = Path(args.path).resolve()
+    problems: list[str] = []
+    warnings: list[str] = []
+    conf = read_conf(project)
+    if not conf:
+        say("factory.conf not found: run `factory init`.")
+        return 1
+    if not (conf.get("check") or conf.get("test")):
+        problems.append("factory.conf: set `check` or at least `test`.")
+    if not stacks_of(conf):
+        warnings.append("factory.conf: no stack selected.")
+    manifest = load_manifest(project)
+    if manifest.get("version") != VERSION:
+        warnings.append(f"project synced with kit {manifest.get('version')}, kit is {VERSION}: run `factory sync`.")
+    if setting(conf, "sandbox") != "off" and sandbox_missing():
+        missing = sandbox_missing()
+        warnings.append(f"the agent sandbox needs {' and '.join(missing)}: sudo apt-get install "
+                        f"{' '.join(missing).replace('bwrap', 'bubblewrap')} (or `sandbox = off`). "
+                        "Deliveries with Claude stop until then.")
+    elif setting(conf, "sandbox") != "off" and sandbox_blocked_by_apparmor():
+        warnings.append(f"{APPARMOR_HELP}. Deliveries with Claude stop until then.")
+    for rel, recorded in manifest.get("files", {}).items():
+        target = project / rel
+        if not target.exists():
+            problems.append(f"missing managed file {rel}: run `factory sync`.")
+        elif sha(target.read_bytes()) != recorded:
+            warnings.append(f"{rel} changed locally (sync will keep it).")
+    for rel in EXECUTABLE:
+        target = project / rel
+        if target.exists() and not os.access(target, os.X_OK):
+            problems.append(f"{rel} is not executable.")
+    for rel in conventions_for(stacks_of(conf)):
+        doc = project / CONVENTIONS_DIR / rel
+        if doc.exists() and not re.search(r"^(Enforced by:|\*\*Not enforced\*\*:)", doc.read_text(), re.MULTILINE):
+            warnings.append(f"{CONVENTIONS_DIR}/{rel} is prose only: add a rule (/create-rule) or a 'Not enforced' reason.")
+    if PYTHON_STACKS & set(stacks_of(conf)):
+        root = project / python_path(conf, "")
+        configs = [root / "ruff.toml", root / ".ruff.toml", root / "pyproject.toml"]
+        if not any(c.exists() and "ruff.factory.toml" in c.read_text() for c in configs):
+            warnings.append(f"the ruff config in {root.relative_to(project)} does not extend ruff.factory.toml.")
+    budget = int(conf.get("prose_budget") or DEFAULT_PROSE_BUDGET)
+    _, prose_total = prose_report(project)
+    if prose_total > budget:
+        warnings.append(f"agent instructions cost about {prose_total} tokens per session (budget {budget}): see `factory prose`.")
+    agents = project / "AGENTS.md"
+    if not agents.exists():
+        problems.append("AGENTS.md is missing.")
+    else:
+        text = agents.read_text()
+        for name in BLOCKS:
+            if f"<!-- factory:{name}:start -->" not in text:
+                problems.append(f"AGENTS.md has no `{name}` block: run `factory sync`.")
+    claude_md = project / "CLAUDE.md"
+    if not claude_md.exists() or "@AGENTS.md" not in claude_md.read_text():
+        problems.append("CLAUDE.md must import AGENTS.md (`@AGENTS.md`).")
+    if is_git_repo(project):
+        if git(project, "config", "--get", "core.hooksPath").stdout.strip() != ".githooks":
+            problems.append("git hooks are not enabled: run `factory sync`.")
+    else:
+        problems.append("not a git repository.")
+
+    for w in warnings:
+        say(f"  warn  {w}")
+    for p in problems:
+        say(f"  FAIL  {p}")
+    if not problems:
+        say("  ok    setup")
+    if args.run and not problems:
+        command = conf.get("check") or " && ".join(conf[k] for k in ("format", "lint", "typecheck", "arch_check", "test") if conf.get(k))
+        say(f"  run   {command}")
+        result = subprocess.run(command, shell=True, cwd=project)
+        say("  ok    checks pass" if result.returncode == 0 else f"  FAIL  check command exited {result.returncode}")
+        return result.returncode
+    return 1 if problems else 0
+
+
+# --------------------------------------------------------------------------- prose budget
+
+DEFAULT_PROSE_BUDGET = 4000
+
+
+def estimate_tokens(text: str) -> int:
+    return round(len(text) / 4)
+
+
+def prose_report(project: Path) -> tuple[list[tuple[str, int]], int]:
+    """Tokens every agent session pays for: AGENTS.md by block, plus the rest of CLAUDE.md."""
+    rows: list[tuple[str, int]] = []
+    agents = project / "AGENTS.md"
+    text = agents.read_text() if agents.exists() else ""
+    rest = text
+    for name in BLOCKS:
+        match = re.search(rf"<!-- factory:{name}:start -->.*?<!-- factory:{name}:end -->", text, re.DOTALL)
+        if match:
+            rows.append((f"AGENTS.md · {name} (kit)", estimate_tokens(match.group(0))))
+            rest = rest.replace(match.group(0), "")
+    rows.append(("AGENTS.md · the rest (yours)", estimate_tokens(rest)))
+    claude = project / "CLAUDE.md"
+    if claude.exists():
+        rows.append(("CLAUDE.md (without the import)", estimate_tokens(claude.read_text().replace("@AGENTS.md", ""))))
+    return rows, sum(t for _, t in rows)
+
+
+def cmd_prose(args: argparse.Namespace) -> int:
+    project = Path(args.path).resolve()
+    budget = int(read_conf(project).get("prose_budget") or DEFAULT_PROSE_BUDGET)
+    rows, total = prose_report(project)
+    for label, tokens in rows:
+        say(f"  {tokens:>6}  {label}")
+    say(f"  {total:>6}  total, about {budget} allowed (prose_budget)")
+    say("\nEvery session pays this. Move what a rule can check into a rule (/create-rule) and delete the prose.")
+    return 0 if total <= budget else 1
+
+
+# --------------------------------------------------------------------------- delivery: factory go
+
+RUN_DIR = ".factory/runs"
+WORKTREE_DIR = ".factory/worktrees"
+DELIVERY_DEFAULTS = {
+    "runner_plan": "claude-plan",
+    "model_plan": "",
+    "runner_implement": "claude",
+    "model_implement": "",
+    "runner_review": "claude-review",
+    "model_review": "",
+    "plan_approval": "auto",
+    "review": "on",
+    "pr": "on",
+    "max_attempts": "3",
+    "max_review_cycles": "2",
+    "runner_timeout": "3600",
+    "require_tests": "on",
+    "test_files": "",
+    "test_pattern": "test_*.py,*_test.py,*.test.ts,*.spec.ts",
+    "runner_acceptance": "claude",
+    "model_acceptance": "",
+    "acceptance": "auto",
+    "acceptance_regression_max": "5",
+    "max_feature_cost_usd": "10",
+    "max_feature_minutes": "90",
+    "daily_cost_usd": "30",
+    "automerge": "off",
+    "ci_wait": "on",
+    "ci_timeout": "1800",
+    "merge_method": "merge",
+    "risky_paths": "",
+    "trust_window": "10",
+    "trust_min_deliveries": "5",
+    "trust_first_pass_rate": "0.7",
+    "plan_in_repo": "off",
+    "sandbox": "off",
+    "sandbox_domains": "",
+    "risk_keywords": ("security,vulnerab,access control,permission,authoriz,authentic,login,password,secret,"
+                      "payment,billing,personal data,gdpr,migration,encrypt"),
+    "review_polish": "on",
+    "runner_ticket": "claude-ticket",
+    "model_ticket": "",
+    "jira_site": "",
+    "branch_pattern": "",
+    "commit_suffix": "[{key}]",
+}
+TICKET_KEY = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
+COMMIT_TYPES = {"feat", "fix", "refactor", "perf", "docs", "test", "chore", "build", "ci", "style"}
+WAITING = {"plan-review", "needs-human", "over-budget"}
+FINISHED = {"pr-open", "done", "failed", "merged"}
+ACCEPTANCE_CRITERIA = re.compile(r"(?im)acceptance criteria|criterios de aceptaci|^\s*(given|when|then)\b|^\s*- \[ \]")
+PHASE_HEADING = re.compile(r"^#{2,4}\s+(Phase\s+\d+\b[^\n]*)$", re.MULTILINE)
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,48}$")
+DIFF_LIMIT = 120_000
+
+
+class DeliveryError(Exception):
+    pass
+
+
+class OverBudget(DeliveryError):
+    pass
+
+
+class NeedsHuman(DeliveryError):
+    """Something only the human can fix (a missing tool, say). The delivery resumes with `factory go NAME`."""
+
+
+def factory_home() -> Path:
+    return Path(os.environ.get("FACTORY_HOME") or Path.home() / ".factory")
+
+
+def project_key(project: Path) -> str:
+    return f"{project.name}-{sha(str(project).encode())[:8]}"
+
+
+def append_jsonl(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        f.write(json.dumps(data) + "\n")
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def spent_today() -> float:
+    today = time.strftime("%Y-%m-%d")
+    events = read_jsonl(factory_home() / "telemetry" / "events.jsonl")
+    return sum(e.get("cost_usd") or 0 for e in events if str(e.get("ts", "")).startswith(today))
+
+
+def delivery_records(project: Path) -> list[dict]:
+    records = [json.loads(p.read_text()) for p in (project / RUN_DIR).glob("*/record.json")]
+    return sorted(records, key=lambda r: r.get("finished", ""))
+
+
+def trust_status(project: Path, conf: dict[str, str]) -> tuple[bool, list[str]]:
+    """Has this project earned automerge? Judged on its own recent deliveries."""
+    window = int(setting(conf, "trust_window"))
+    minimum = int(setting(conf, "trust_min_deliveries"))
+    threshold = float(setting(conf, "trust_first_pass_rate"))
+    recent = delivery_records(project)[-window:]
+    lines = [f"last {len(recent)} deliveries (window {window}, minimum {minimum})"]
+    if len(recent) < minimum:
+        return False, lines + [f"not enough deliveries yet: {len(recent)}/{minimum}"]
+    rate = sum(1 for r in recent if r.get("first_pass")) / len(recent)
+    lines.append(f"first-pass rate {rate:.0%} (needs {threshold:.0%})")
+    failed = [r["feature"] for r in recent[-3:] if r.get("status") == "failed"]
+    if failed:
+        lines.append(f"a recent delivery failed: {', '.join(failed)}")
+    accepted = [r for r in recent if r.get("acceptance_first_try") is not None]
+    if accepted:
+        lines.append(f"sealed acceptance passed first try {sum(1 for r in accepted if r['acceptance_first_try']) / len(accepted):.0%}")
+    return rate >= threshold and not failed, lines
+
+
+def setting(conf: dict[str, str], key: str) -> str:
+    return conf.get(key) or DELIVERY_DEFAULTS[key]
+
+
+def load_runners(project: Path) -> dict[str, str]:
+    runners: dict[str, str] = {}
+    for path in (KIT / "runners.conf", Path.home() / ".factory" / "runners.conf", project / ".factory" / "runners.conf"):
+        if path.exists():
+            for raw in path.read_text().splitlines():
+                line = raw.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, value = line.split("=", 1)
+                    runners[key.strip()] = value.strip()
+    return runners
+
+
+def runner_command(project: Path, name: str, model: str, prompt_file: Path, settings: str = "{}") -> str:
+    runners = load_runners(project)
+    if name not in runners:
+        raise DeliveryError(f"unknown runner {name!r}: see `factory runners`")
+    command = runners[name]
+    if not model:
+        command = re.sub(r"\s*--model\s+\{model\}", "", command)
+    return (command.replace("{model}", shlex.quote(model)).replace("{prompt_file}", shlex.quote(str(prompt_file)))
+            .replace("{settings}", shlex.quote(settings)))
+
+
+SANDBOX_TOOLS = ("bwrap", "socat")  # what Claude Code's sandbox needs on Linux; macOS has it built in
+
+
+def sandbox_missing() -> list[str]:
+    return [tool for tool in SANDBOX_TOOLS if not shutil.which(tool)] if sys.platform.startswith("linux") else []
+
+
+def sandbox_blocked_by_apparmor() -> bool:
+    """Ubuntu 24.04+: AppArmor lets bwrap start but denies the capability Claude Code needs inside it, so every
+    sandboxed command fails with `apply-seccomp: ... nested userns is capability-restricted`."""
+    root = Path(os.environ.get("FACTORY_SYSROOT", "/"))  # tests point this at a fake system
+    flag = root / "proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+    return (sys.platform.startswith("linux") and flag.exists() and flag.read_text().strip() == "1"
+            and (root / "etc/apparmor.d/bwrap-userns-restrict").exists()
+            and not (root / "etc/apparmor.d/bwrap").exists())
+
+
+APPARMOR_HELP = ("AppArmor on this system blocks Claude Code's sandbox (apparmor_restrict_unprivileged_userns = 1 with "
+                 "the bwrap-userns-restrict profile). Set `sandbox = off`, or see the Ubuntu note in the README")
+
+
+def agent_settings(project: Path, conf: dict[str, str], worktree: Path) -> str:
+    """Claude Code settings for an unattended agent: English output and, unless sandbox = off, the OS sandbox.
+
+    The sandbox wraps every shell command of the agent and its subprocesses: writes only inside the worktree,
+    no network except sandbox_domains, no Unix sockets (so no Docker), and no retry outside the sandbox.
+    """
+    settings: dict = {"language": "English"}
+    if setting(conf, "sandbox") == "off":
+        return json.dumps(settings)
+    common = Path(git(project, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
+    # A worktree commits into the main repository's .git: objects, refs, logs and its own worktrees/<name>.
+    # Never hooks or config, which run or apply outside the sandbox later.
+    git_writes = [str(common / part) for part in ("objects", "refs", "logs", f"worktrees/{worktree.name}")]
+    settings["sandbox"] = {
+        "enabled": True,
+        "failIfUnavailable": True,
+        "allowUnsandboxedCommands": False,
+        "excludedCommands": [],
+        "network": {
+            "allowedDomains": [d.strip() for d in setting(conf, "sandbox_domains").split(",") if d.strip()],
+            "strictAllowlist": True,
+            "allowAllUnixSockets": False,
+        },
+        "filesystem": {"allowWrite": git_writes},
+    }
+    # File tools are not sandboxed: deny rules keep them off credentials and off what runs outside the agent.
+    settings["permissions"] = {"deny": [
+        "Read(**/.env)", "Read(**/.env.local)", "Read(**/.env.*.local)", "Read(**/.env.production)",
+        "Read(**/.env.development)", "Read(~/.ssh/**)", "Read(~/.aws/**)",
+        "Edit(.githooks/**)", "Edit(.factory/hooks/**)", "Edit(.claude/**)", "Edit(.cursor/**)",
+    ]}
+    return json.dumps(settings)
+
+
+def last_line_value(text: str, key: str) -> str:
+    matches = re.findall(rf"^\s*`?{key}:\s*([A-Za-z_]+)", text, re.MULTILINE)
+    return matches[-1].upper() if matches else ""
+
+
+def markdown_section(text: str, title: str) -> str:
+    """The body of a `## title` / `### title` section, or "" when missing or saying none."""
+    match = re.search(rf"^#{{2,4}}\s*{re.escape(title)}\s*\n(.*?)(?=^#{{1,4}}\s|^\s*`?VERDICT:|\Z)", text,
+                      re.MULTILINE | re.DOTALL | re.IGNORECASE)
+    body = match.group(1).strip() if match else ""
+    return "" if re.fullmatch(r"(?i)[-*\s]*(none|n/a|nothing)\.?", body or "none") else body
+
+
+def risk_signals(text: str, keywords: str) -> list[str]:
+    lowered = text.lower()
+    return [k for k in (w.strip().lower() for w in keywords.split(",")) if k and k in lowered]
+
+
+def check_phase(plan: str, phase: str) -> str:
+    """The plan with every to-do of the given phase checked."""
+    for i, match in enumerate(headings := list(PHASE_HEADING.finditer(plan))):
+        if match.group(1).strip() == phase:
+            end = headings[i + 1].start() if i + 1 < len(headings) else len(plan)
+            return plan[: match.end()] + plan[match.end() : end].replace("- [ ]", "- [x]") + plan[end:]
+    return plan.replace("- [ ]", "- [x]") if phase == "the whole plan" else plan
+
+
+def as_modules(paths: list[str]) -> list[str]:
+    """Test file paths as dotted modules, for runners such as `manage.py test`."""
+    return [p[:-3].replace("/", ".") if p.endswith(".py") else p for p in paths]
+
+
+def fill_test_command(template: str, tests: list[str], conf: dict[str, str]) -> str:
+    """Substitute `{files}` and `{modules}` in `test_files`. Both red check and sealed runs use this."""
+    prefix = python_path(conf, "").rstrip("/")
+    relative = [t[len(prefix) + 1:] if prefix and t.startswith(prefix + "/") else t for t in tests]
+    command = template.replace("{files}", " ".join(shlex.quote(t) for t in relative))
+    command = command.replace("{modules}", " ".join(shlex.quote(m) for m in as_modules(relative)))
+    leftover = [token for token in ("{files}", "{modules}") if token in command]
+    if leftover:
+        raise DeliveryError(f"test_files still contains {', '.join(leftover)}")
+    return command
+
+
+def tests_executed(result: subprocess.CompletedProcess) -> bool:
+    """True when the runner collected and ran tests. A crash or a usage error is not a failing test."""
+    output = f"{result.stdout}\n{result.stderr}"
+    if result.returncode not in (0, 1):
+        return False
+    if re.search(r"(?im)(?:^NO TESTS RAN\b|^Ran 0 tests\b|collected 0 items|no tests ran)", output):
+        return False
+    if re.search(r"\{(?:files|modules)\}", output):
+        return False
+    return True
+
+
+def pending_phase(plan: str) -> str | None:
+    """The first phase with an unchecked to-do, or None when the plan is complete."""
+    headings = list(PHASE_HEADING.finditer(plan))
+    if not headings:
+        return "the whole plan" if "- [ ]" in plan else None
+    for i, match in enumerate(headings):
+        end = headings[i + 1].start() if i + 1 < len(headings) else len(plan)
+        if "- [ ]" in plan[match.end() : end]:
+            return match.group(1).strip()
+    return None
+
+
+def tail(text: str, lines: int = 80) -> str:
+    return "\n".join(text.strip().splitlines()[-lines:])
+
+
+class Delivery:
+    def __init__(self, project: Path, name: str) -> None:
+        self.project = project
+        self.name = name
+        self.conf = read_conf(project)
+        self.dir = project / RUN_DIR / name
+        self.wt = project / WORKTREE_DIR / name
+        self.state_file = self.dir / "state.json"
+        self.state: dict = json.loads(self.state_file.read_text()) if self.state_file.exists() else {}
+
+    # ----------------------------------------------------------------- bookkeeping
+
+    def save(self) -> None:
+        # Write then rename: a crash mid-write never leaves a half-written state.json.
+        self.dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_file.with_name(f".state.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(self.state, indent=2) + "\n")
+        os.replace(tmp, self.state_file)
+
+    def lock(self) -> None:
+        """One process per delivery: a second `factory go` or `approve` on it stops instead of racing."""
+        if getattr(self, "_lock", None) or fcntl is None:
+            return
+        self.dir.mkdir(parents=True, exist_ok=True)
+        handle = open(self.dir / ".lock", "a+")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.seek(0)
+            raise SystemExit(f"{self.name} is already running (pid {handle.read().strip() or '?'}). "
+                             f"Follow it with `factory status {self.name}`.") from None
+        handle.truncate(0)
+        handle.write(str(os.getpid()))
+        handle.flush()
+        self._lock = handle
+
+    def event(self, **data: object) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        data = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "feature": self.name, **data}
+        append_jsonl(self.dir / "events.jsonl", data)
+        append_jsonl(factory_home() / "telemetry" / "events.jsonl", {"project": project_key(self.project), **data})
+
+    def set_status(self, status: str, reason: str = "") -> None:
+        if status in ("needs-human", "over-budget") and self.state.get("status") not in WAITING:
+            self.state["resume"] = self.state.get("status", "implementing")
+        self.state["status"] = status
+        if reason:
+            self.state["reason"] = reason
+        self.event(stage="status", status=status, reason=reason)
+        self.save()
+        say(f"  [{self.name}] {status}{': ' + reason if reason else ''}")
+
+    def give_feedback(self, text: str, count: bool = True) -> None:
+        self.state["feedback"] = text
+        if count:
+            self.state["feedback_count"] = self.state.get("feedback_count", 0) + 1
+        self.state["status"] = "implementing"
+        self.save()
+        say(f"  [{self.name}] feedback → implementer: {text.splitlines()[0][:110]}")
+
+    def git(self, *args: str, cwd: Path | None = None, check: bool = False) -> subprocess.CompletedProcess:
+        result = git(cwd or self.wt, *args)
+        if check and result.returncode != 0:
+            raise DeliveryError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+        return result
+
+    def sh(self, command: str, cwd: Path | None = None, timeout: int | None = None) -> subprocess.CompletedProcess:
+        # No bytecode: checks must not leave files an agent could commit by accident.
+        # FACTORY_RUN: the guard hook applies its strict rules to the unattended agents.
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "FACTORY_RUN": "1"}
+        return subprocess.run(command, shell=True, cwd=cwd or self.wt, capture_output=True, text=True, timeout=timeout, env=env)
+
+    @property
+    def plan_rel(self) -> str:
+        if setting(self.conf, "plan_in_repo") == "on":
+            return f".agents/plans/{self.name}/plan.md"
+        return ".factory/plan.md"  # git-ignored through info/exclude: the plan never lands in the PR
+
+    def plan_text(self) -> str:
+        path = self.wt / self.plan_rel
+        return path.read_text() if path.exists() else ""
+
+    # ----------------------------------------------------------------- agents
+
+    def check_budget(self) -> None:
+        cost, minutes = self.state.get("cost_usd", 0), self.state.get("agent_seconds", 0) / 60
+        if cost >= float(setting(self.conf, "max_feature_cost_usd")):
+            raise OverBudget(f"feature cost ${cost:.2f} reached max_feature_cost_usd")
+        if minutes >= float(setting(self.conf, "max_feature_minutes")):
+            raise OverBudget(f"{minutes:.0f} agent minutes reached max_feature_minutes")
+        today = spent_today()
+        if today >= float(setting(self.conf, "daily_cost_usd")):
+            raise OverBudget(f"${today:.2f} spent today on every project reached daily_cost_usd")
+
+    def call(self, stage: str, role: str, prompt: str, cwd: Path | None = None) -> str:
+        self.check_budget()
+        runner = setting(self.conf, f"runner_{role}")
+        model = setting(self.conf, f"model_{role}")
+        self.state["calls"] = self.state.get("calls", 0) + 1
+        prefix = f"{self.state['calls']:02d}-{stage}"
+        prompt_file = self.dir / f"{prefix}.prompt.md"
+        prompt_file.write_text(prompt)
+        if "{settings}" in load_runners(self.project).get(runner, "") and setting(self.conf, "sandbox") != "off":
+            missing = sandbox_missing()
+            if missing:
+                raise NeedsHuman(f"the agent sandbox needs {' and '.join(missing)}: install them "
+                                 f"(sudo apt-get install {' '.join(missing).replace('bwrap', 'bubblewrap')}) "
+                                 f"or set `sandbox = off` in factory.conf, then `factory go {self.name}`")
+            if sandbox_blocked_by_apparmor():
+                raise NeedsHuman(f"{APPARMOR_HELP}, then `factory go {self.name}`")
+        command = runner_command(self.project, runner, model, prompt_file,
+                                 agent_settings(self.project, self.conf, cwd or self.wt))
+        say(f"  [{self.name}] {stage}: {runner}{' · ' + model if model else ''}")
+        started = time.time()
+        try:
+            result = self.sh(command, cwd=cwd, timeout=int(setting(self.conf, "runner_timeout")))
+            stdout, stderr, code = result.stdout, result.stderr, result.returncode
+        except subprocess.TimeoutExpired as exc:
+            stdout, stderr, code = str(exc.stdout or ""), "timeout", 124
+        seconds = round(time.time() - started, 1)
+        (self.dir / f"{prefix}.log").write_text(f"$ {command}\nexit {code}\n\n--- stdout\n{stdout}\n--- stderr\n{stderr}\n")
+        text, cost = stdout, None
+        try:
+            data = json.loads(stdout.strip())
+            if isinstance(data, dict) and "result" in data:
+                text, cost = str(data.get("result") or ""), data.get("total_cost_usd")
+        except json.JSONDecodeError:
+            pass
+        self.state["cost_usd"] = round(self.state.get("cost_usd", 0) + (cost or 0), 4)
+        self.state["agent_seconds"] = round(self.state.get("agent_seconds", 0) + seconds, 1)
+        self.event(stage=stage, runner=runner, model=model, seconds=seconds, cost_usd=cost, exit=code)
+        self.save()
+        if code != 0 and not text.strip():
+            raise DeliveryError(f"{stage} runner exited {code}: see {self.dir / (prefix + '.log')}")
+        return text
+
+    def board(self) -> str:
+        lines = []
+        for other in sorted((self.project / RUN_DIR).glob("*/state.json")):
+            data = json.loads(other.read_text())
+            if data.get("name") == self.name or data.get("status") in FINISHED:
+                continue
+            files = sorted(data.get("files", []))
+            lines.append(f"- `{data['name']}` ({data.get('status')}): {data.get('task', '').splitlines()[0][:120]}")
+            if files:
+                lines.append(f"  files: {', '.join(files[:30])}")
+            for note in data.get("board_notes", []):
+                lines.append(f"  note: {note}")
+        return "\n".join(lines) or "None."
+
+    # ----------------------------------------------------------------- stages
+
+    def branch_name(self) -> str:
+        key = self.state.get("ticket", "")
+        default = ("{type}/{number}-{slug}" if key.startswith("#") else "{type}/{key}-{slug}") if key else "feat/{name}"
+        pattern = setting(self.conf, "branch_pattern") or default
+        branch = pattern.format(name=self.name, key=key, number=key.lstrip("#"), type=self.state.get("ticket_type", "feat"),
+                                slug=self.state.get("ticket_slug", self.name))
+        return re.sub(r"[^A-Za-z0-9/._-]", "-", branch).strip("-/")
+
+    def ticket_suffix(self) -> str:
+        key = self.state.get("ticket")
+        if not key:
+            return ""
+        return f"({key})" if key.startswith("#") else setting(self.conf, "commit_suffix").format(key=key)
+
+    def commit_rule(self) -> str:
+        suffix = self.ticket_suffix()
+        return f" End every commit subject with ` {suffix}`, e.g. `fix(scope): summary {suffix}`." if suffix else ""
+
+    def ignore_plan(self) -> None:
+        if setting(self.conf, "plan_in_repo") == "on":
+            return
+        common = Path(git(self.project, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
+        exclude = common / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        lines = exclude.read_text().splitlines() if exclude.exists() else []
+        if "/.factory/plan.md" not in lines:
+            exclude.write_text("\n".join([*lines, "# factory: delivery plans stay out of the repository", "/.factory/plan.md"]) + "\n")
+
+    def start(self, task: str) -> None:
+        if not NAME_RE.match(self.name):
+            raise DeliveryError("the name must be lowercase letters, digits and dashes, e.g. add-login")
+        base = self.conf.get("integration_branch") or self.conf.get("main_branch") or "main"
+        remote = self.conf.get("remote") or "origin"
+        has_remote = git(self.project, "remote", "get-url", remote).returncode == 0
+        if has_remote:
+            git(self.project, "fetch", "-q", remote, base)
+        base_ref = f"{remote}/{base}" if has_remote and git(self.project, "rev-parse", "-q", "--verify", f"{remote}/{base}").returncode == 0 else base
+        if git(self.project, "rev-parse", "-q", "--verify", base_ref).returncode != 0:
+            raise DeliveryError(f"base branch {base_ref!r} not found")
+        branch = self.branch_name()
+        if git(self.project, "rev-parse", "-q", "--verify", branch).returncode == 0:
+            raise DeliveryError(f"branch {branch} already exists: pick another name or delete it")
+        self.wt.parent.mkdir(parents=True, exist_ok=True)
+        added = git(self.project, "worktree", "add", "-q", "-b", branch, str(self.wt), base_ref)
+        if added.returncode != 0:
+            raise DeliveryError(f"git worktree add failed: {added.stderr.strip()}")
+        if not (self.wt / ".githooks" / "commit-msg").exists():
+            git(self.project, "worktree", "remove", "--force", str(self.wt))
+            git(self.project, "branch", "-D", branch)
+            raise DeliveryError(f"{base_ref} has no factory setup: commit it (factory init) to {base} first")
+        self.ignore_plan()
+        self.state = {
+            **self.state,
+            "name": self.name,
+            "task": task,
+            "branch": branch,
+            "base": base,
+            "base_ref": base_ref,
+            "base_sha": self.git("rev-parse", "HEAD").stdout.strip(),
+            "remote": remote if has_remote else "",
+            "status": "planning",
+            "attempts": {},
+            "review_cycles": 0,
+            "created": self.state.get("created") or time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        self.save()
+        setup = self.conf.get("setup")
+        if setup:
+            result = self.sh(setup)
+            if result.returncode != 0:
+                raise DeliveryError(f"setup failed: {tail(result.stdout + result.stderr, 20)}")
+        say(f"  [{self.name}] worktree {self.wt.relative_to(self.project)} on {branch} from {base_ref}")
+
+    def stage_ticket(self) -> None:
+        key = self.state["ticket"]
+        task_file = self.dir / "task.md"
+        task_file.unlink(missing_ok=True)
+        prompt = render_prompt("ticket", key=key, site=setting(self.conf, "jira_site") or "the user's Atlassian site",
+                               task_file=str(task_file))
+        output = self.call("ticket", "ticket", prompt, cwd=self.project)
+        if last_line_value(output, "TICKET_READY") != "YES" or not task_file.exists():
+            questions = output.strip()[-1500:]
+            self.set_status("needs-human", f"ticket {key} is not ready to build: fix it in Jira, then `factory go {self.name}`.\n{questions}")
+            self.state["resume"] = "ticket"
+            self.save()
+            return
+        kind = last_line_value(output, "TICKET_TYPE").lower()
+        self.state["ticket_type"] = kind if kind in COMMIT_TYPES else "feat"
+        match = re.findall(r"^\s*`?TICKET_SLUG:\s*([a-z0-9-]+)", output, re.MULTILINE)
+        self.state["ticket_slug"] = (match[-1] if match else self.name)[:40].strip("-")
+        self.start(task_file.read_text())
+
+    def stage_plan(self) -> None:
+        if not self.plan_text():
+            guidelines = (KIT / "skills" / "create-plan" / "references" / "plan-guidelines.md").read_text()
+            # Unattended: phases end with a commit, there is nobody to stop for.
+            guidelines = re.sub(r"`STOP\.[^`]*`", "`Commit the phase (Conventional Commits).`", guidelines)
+            prompt = render_prompt("plan", name=self.name, task=self.state["task"], plan_file=self.plan_rel,
+                                   plan_guidelines=guidelines, board=self.board())
+            output = self.call("plan", "plan", prompt)
+            if not self.plan_text():
+                raise DeliveryError("the planner wrote no plan")
+            self.state["plan_size"] = last_line_value(output, "PLAN_SIZE").lower() or "large"
+            self.state["plan_risk"] = last_line_value(output, "PLAN_RISK").lower() or "high"
+            signals = risk_signals(self.state["task"], setting(self.conf, "risk_keywords"))
+            if signals and self.state["plan_risk"] != "high":
+                self.state["risk_reason"] = f"raised from {self.state['plan_risk']} by the task: {', '.join(signals)}"
+                self.state["plan_risk"] = "high"
+                say(f"  [{self.name}] risk high: {self.state['risk_reason']}")
+            if setting(self.conf, "plan_in_repo") == "on":
+                self.git("add", self.plan_rel, check=True)
+                self.git("commit", "-q", "-m", self.factory_message(f"docs({self.name}): add delivery plan"), check=True)
+            shutil.copy(self.wt / self.plan_rel, self.dir / "plan.md")
+        approval = setting(self.conf, "plan_approval")
+        risk = self.state.get("plan_risk", "high")
+        wait = approval == "human" or (approval == "auto" and risk == "high")
+        if wait and not self.state.get("approved"):
+            self.set_status("plan-review", f"risk {risk}: review {self.wt.relative_to(self.project)}/{self.plan_rel}, then `factory approve {self.name}`")
+        else:
+            self.set_status("acceptance")
+
+    # ----------------------------------------------------------------- sealed acceptance
+
+    @property
+    def acceptance_store(self) -> Path:
+        return factory_home() / "acceptance" / project_key(self.project) / self.name
+
+    def test_files_of(self, files: list[str]) -> list[str]:
+        patterns = [p.strip() for p in setting(self.conf, "test_pattern").split(",") if p.strip()]
+        return [f for f in files if any(fnmatch.fnmatch(Path(f).name, p) for p in patterns)]
+
+    def run_tests(self, root: Path, tests: list[str]) -> subprocess.CompletedProcess:
+        """Run `test_files` on the given test files (paths relative to the project) inside `root`."""
+        prefix = python_path(self.conf, "").rstrip("/")
+        command = fill_test_command(self.conf["test_files"], tests, self.conf)
+        return self.sh(command, cwd=root / prefix if prefix else root)
+
+    def stage_acceptance(self) -> None:
+        checks = self.state.setdefault("checks", {})
+        mode = setting(self.conf, "acceptance")
+        skip = ""
+        if mode == "off":
+            skip = "skipped: acceptance = off"
+        elif (mode == "auto" and not ACCEPTANCE_CRITERIA.search(self.state["task"])
+              and self.state.get("plan_risk") != "high"):
+            # A high-risk change gets a sealed suite even without written criteria: the author takes the
+            # observable behavior from the task and the approved plan.
+            skip = "skipped: the task has no acceptance criteria and the risk is not high (acceptance = auto)"
+        elif not self.conf.get("test_files"):
+            skip = "skipped: set `test_files` in factory.conf"
+        if skip or self.state.get("acceptance", {}).get("status") == "sealed":
+            if skip:
+                checks["acceptance"] = skip
+            self.set_status("implementing")
+            return
+        test_dir = python_path(self.conf, f"tests/acceptance_{self.name.replace('-', '_')}")
+        author_wt = self.dir / "acceptance-author"
+        if author_wt.exists():
+            git(self.project, "worktree", "remove", "--force", str(author_wt))
+        git(self.project, "worktree", "add", "-q", "--detach", str(author_wt), self.state["base_sha"])
+        try:
+            prompt = render_prompt("acceptance", name=self.name, task=self.state["task"], plan=self.plan_text(),
+                                   test_dir=test_dir, test_command=self.conf["test_files"])
+            self.call("acceptance", "acceptance", prompt, cwd=author_wt)
+            folder = author_wt / test_dir
+            files = sorted(str(p.relative_to(author_wt)) for p in folder.rglob("*")
+                           if p.is_file() and "__pycache__" not in p.parts) if folder.exists() else []
+            tests = self.test_files_of(files)
+            if not tests:
+                checks["acceptance"] = "skipped: the acceptance author wrote no tests"
+            elif self.run_tests(author_wt, tests).returncode == 0:
+                checks["acceptance"] = "discarded: the sealed tests passed on the old code (vacuous)"
+                self.event(stage="acceptance-vacuous", files=tests)
+            else:
+                if self.acceptance_store.exists():
+                    shutil.rmtree(self.acceptance_store)
+                for rel in files:
+                    dest = self.acceptance_store / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(author_wt / rel, dest)
+                contract = folder / "FACTORY_CONTRACT.md"
+                self.state["acceptance"] = {
+                    "status": "sealed",
+                    "files": [f for f in files if not f.endswith("FACTORY_CONTRACT.md")],
+                    "tests": tests,
+                    "contract": contract.read_text() if contract.exists() else "",
+                    "runner": f"{setting(self.conf, 'runner_acceptance')} {setting(self.conf, 'model_acceptance')}".strip(),
+                }
+                self.event(stage="acceptance-sealed", files=tests)
+        finally:
+            git(self.project, "worktree", "remove", "--force", str(author_wt))
+        self.set_status("implementing")
+
+    def run_sealed(self, store: Path, files: list[str], tests: list[str]) -> tuple[bool, str]:
+        """Copy a sealed suite into the worktree, run it once, remove it again."""
+        created_dirs: list[Path] = []
+        try:
+            for rel in files:
+                dest = self.wt / rel
+                for parent in reversed(dest.relative_to(self.wt).parents[:-1]):
+                    folder = self.wt / parent
+                    if not folder.exists():
+                        folder.mkdir()
+                        created_dirs.append(folder)
+                shutil.copy(store / rel, dest)
+            result = self.run_tests(self.wt, tests)
+            return result.returncode == 0, result.stdout + result.stderr
+        finally:
+            for rel in files:
+                (self.wt / rel).unlink(missing_ok=True)
+            for folder in reversed(created_dirs):
+                shutil.rmtree(folder, ignore_errors=True)
+
+    @staticmethod
+    def symptoms(output: str) -> str:
+        found: list[str] = []
+        for line in output.splitlines():
+            if "SYMPTOM:" in line:
+                text = "SYMPTOM: " + line.split("SYMPTOM:", 1)[1].strip().strip("'\")")
+                if text not in found:
+                    found.append(text)
+        return "\n".join(f"- {s}" for s in found[:20]) or "- (the failing checks gave no SYMPTOM message)"
+
+    def regression_suites(self) -> list[dict]:
+        """Sealed suites of features already merged into the base: they must keep passing."""
+        base_ref = self.state["base_ref"]
+        suites = []
+        for path in (self.project / RUN_DIR).glob("*/state.json"):
+            data = json.loads(path.read_text())
+            acc = data.get("acceptance", {})
+            if data.get("name") == self.name or acc.get("status") != "sealed" or not data.get("head_sha"):
+                continue
+            merged = data.get("status") == "merged" or git(self.project, "merge-base", "--is-ancestor", data["head_sha"], base_ref).returncode == 0
+            store = factory_home() / "acceptance" / project_key(self.project) / data["name"]
+            if merged and store.exists():
+                suites.append({"name": data["name"], "store": store, "created": data.get("created", ""), **acc})
+        suites.sort(key=lambda s: s["created"])
+        return suites[-int(setting(self.conf, "acceptance_regression_max")):]
+
+    def factory_message(self, subject: str) -> str:
+        suffix = self.ticket_suffix()
+        return f"{subject} {suffix}" if suffix else subject
+
+    def stage_implement(self) -> None:
+        retry = self.state.get("retry_phase")
+        phase = retry if retry and retry != "fixes" else pending_phase(self.plan_text())
+        feedback = self.state.pop("feedback", "")
+        if phase is None and not feedback:
+            self.set_status("verifying")
+            return
+        if phase and retry == phase:
+            target = f"{phase} again (its to-dos may be checked already, but the factory checks failed)"
+        else:
+            target = phase if phase else "the fixes in the feedback below (every phase of the plan is done)"
+        key = phase or "fixes"
+        attempts = self.state["attempts"].get(key, 0) + 1
+        if attempts > int(setting(self.conf, "max_attempts")):
+            self.set_status("failed", f"{key}: still failing after {attempts - 1} attempts. Last feedback: {feedback.splitlines()[0][:200] if feedback else '-'}")
+            return
+        self.state["attempts"][key] = attempts
+        head = self.git("rev-parse", "HEAD").stdout.strip()
+        prompt = render_prompt(
+            "implement", name=self.name, task=self.state["task"], branch=self.state["branch"],
+            plan_file=self.plan_rel, phase=target,
+            plan_note=("Check them in the plan file as you complete them, and commit the plan with your work."
+                       if setting(self.conf, "plan_in_repo") == "on" else
+                       "Check them in the plan file as you complete them. The plan file is git-ignored: never add it."),
+            commit_note=self.commit_rule(),
+            feedback=f"# Feedback from the previous attempt\n\nFix this first:\n\n{feedback}" if feedback else "",
+            contract=self.contract_section(),
+            commit_skill=(KIT / "skills" / "commit" / "SKILL.md").read_text(),
+        )
+        output = self.call(f"implement-{key.split(':')[0].lower().replace(' ', '')}", "implement", prompt)
+        self.collect_board_notes(output)
+        unverified = markdown_section(output, "Not verified")
+        if unverified:
+            notes = self.state.setdefault("not_verified", [])
+            for line in (l.strip("-* ").strip() for l in unverified.splitlines()):
+                if line.startswith("RESULT:"):
+                    break  # the section runs into the final RESULT line
+                if NOTHING_UNVERIFIED.match(line):
+                    continue
+                if line and line not in notes:
+                    notes.append(line)
+        result = last_line_value(output, "RESULT")
+        if result == "BLOCKED":
+            self.set_status("needs-human", f"implementer blocked on {key}: {output.strip().splitlines()[-1][:200]}")
+            return
+        problems = []
+        if self.git("status", "--porcelain").stdout.strip():
+            problems.append("The worktree has uncommitted changes. Commit your work (Conventional Commits) and leave it clean.")
+        if self.git("rev-parse", "HEAD").stdout.strip() == head:
+            problems.append("No new commit was made. Implement the phase and commit it.")
+        if not problems:
+            gate = self.run_gates()
+            if gate:
+                problems.append(gate)
+        if not problems and phase and pending_phase(self.plan_text()) == phase:
+            self.close_phase(phase)
+        self.state["files"] = self.changed_files()
+        if problems:
+            self.state["retry_phase"] = key
+            self.give_feedback("\n\n".join(problems))
+            return
+        self.state.pop("retry_phase", None)
+        if self.plan_text():
+            shutil.copy(self.wt / self.plan_rel, self.dir / "plan.md")
+        self.save()
+
+    def close_phase(self, phase: str) -> None:
+        """The phase is committed and the checks pass: the factory checks its to-dos, no agent call needed."""
+        plan = self.wt / self.plan_rel
+        plan.write_text(check_phase(plan.read_text(), phase))
+        shutil.copy(plan, self.dir / "plan.md")
+        if setting(self.conf, "plan_in_repo") == "on":
+            self.git("add", self.plan_rel, check=True)
+            self.git("commit", "-q", "-m", self.factory_message(f"docs({self.name}): close {phase.split(':')[0].lower()} in the plan"), check=True)
+        self.event(stage="close-phase", phase=phase)
+
+    def contract_section(self) -> str:
+        acc = self.state.get("acceptance", {})
+        if acc.get("status") != "sealed":
+            return ""
+        return ("# Interface contract\n\nSealed acceptance checks that you cannot see will verify this task through the "
+                "contract below. Implement it exactly (names, paths, signatures, shapes). Do not look for the checks.\n\n"
+                + (acc.get("contract") or "(no contract file: follow the task and the plan)"))
+
+    def run_gates(self) -> str:
+        """Run the project's checks in the worktree. Returns the failure text, or '' when they pass."""
+        commands = [self.conf["check"]] if self.conf.get("check") else [
+            self.conf[k] for k in ("format", "lint", "typecheck", "arch_check", "test") if self.conf.get(k)
+        ]
+        if not commands:
+            raise DeliveryError("factory.conf has no check or test command: the factory will not ship unchecked code")
+        for command in commands:
+            result = self.sh(command)
+            self.event(stage="gate", command=command, exit=result.returncode)
+            if result.returncode != 0:
+                return f"The check `{command}` failed. Fix the cause (never weaken the check):\n\n```\n{tail(result.stdout + result.stderr)}\n```"
+        self.state.setdefault("checks", {})["gates"] = f"passed: `{'` · `'.join(commands)}`"
+        return ""
+
+    def changed_files(self) -> list[str]:
+        out = self.git("diff", "--name-only", f"{self.state['base_sha']}...HEAD").stdout
+        return [f for f in out.splitlines() if f and not f.startswith(".agents/plans/")]
+
+    def collect_board_notes(self, output: str) -> None:
+        match = re.search(r"^##\s*Board notes\s*\n(.*?)(?=^##\s|^\s*`?RESULT:|\Z)", output, re.MULTILINE | re.DOTALL)
+        if match:
+            notes = [l.strip("-* ").strip() for l in match.group(1).splitlines() if l.strip("-* ").strip()]
+            self.state.setdefault("board_notes", []).extend(notes[:10])
+
+    def stage_verify(self) -> None:
+        patterns = [p.strip() for p in setting(self.conf, "test_pattern").split(",") if p.strip()]
+        out = self.git("diff", "--name-only", "--diff-filter=AM", f"{self.state['base_sha']}...HEAD").stdout
+        tests = [f for f in out.splitlines() if any(fnmatch.fnmatch(Path(f).name, p) for p in patterns)]
+        checks = self.state.setdefault("checks", {})
+        if not tests:
+            if setting(self.conf, "require_tests") == "on":
+                self.give_feedback("The change adds or changes no tests. Add tests that fail without your change and pass with it.")
+                return
+            checks["red"] = "skipped: no tests changed (require_tests = off)"
+        elif not self.conf.get("test_files"):
+            checks["red"] = "skipped: set `test_files` in factory.conf to enable it"
+        else:
+            failing_on_base = self.red_check(tests)
+            if not failing_on_base:
+                self.give_feedback(
+                    "Red check failed: your new or changed tests also PASS on the code before your change, so they prove "
+                    f"nothing. Make them assert the new behavior:\n\n" + "\n".join(f"- {t}" for t in tests)
+                )
+                return
+            checks["red"] = f"passed: {len(tests)} test file(s) fail on {self.state['base_ref']} and pass on the branch"
+        acc = self.state.get("acceptance", {})
+        if acc.get("status") == "sealed":
+            ok, output = self.run_sealed(self.acceptance_store, acc["files"], acc["tests"])
+            self.event(stage="acceptance-run", passed=ok)
+            (self.dir / "acceptance.log").write_text(output)
+            if not ok:
+                self.state["acceptance_failures"] = self.state.get("acceptance_failures", 0) + 1
+                self.give_feedback(
+                    "Sealed acceptance checks failed. You cannot see them; fix the behavior these symptoms describe "
+                    f"(the interface contract is in your instructions):\n\n{self.symptoms(output)}"
+                )
+                return
+            checks["acceptance"] = f"passed: sealed suite of {len(acc['tests'])} file(s) by {acc.get('runner') or 'the acceptance author'}"
+        suites = self.regression_suites()
+        for suite in suites:
+            ok, output = self.run_sealed(suite["store"], suite["files"], suite["tests"])
+            self.event(stage="regression-run", suite=suite["name"], passed=ok)
+            if not ok:
+                self.give_feedback(
+                    f"Your change breaks the delivered behavior of `{suite['name']}` (its sealed acceptance checks fail). "
+                    f"Keep that behavior working:\n\n{self.symptoms(output)}"
+                )
+                return
+        if suites:
+            checks["regression"] = f"passed: sealed suites of {', '.join(s['name'] for s in suites)}"
+        e2e = self.conf.get("e2e")
+        if e2e:
+            # Once per verification, not per phase: end-to-end suites are slow. The factory runs them outside the
+            # agent sandbox, so they may start browsers and reach the services `setup` started.
+            result = self.sh(e2e, timeout=int(setting(self.conf, "runner_timeout")))
+            self.event(stage="e2e", exit=result.returncode)
+            if result.returncode != 0:
+                self.give_feedback(f"The end-to-end check `{e2e}` failed. Fix the cause (never weaken the check):\n\n"
+                                   f"```\n{tail(result.stdout + result.stderr)}\n```")
+                return
+            checks["e2e"] = f"passed: `{e2e}`"
+        self.set_status("reviewing" if setting(self.conf, "review") == "on" else "shipping")
+
+    def red_check_copies(self, tests: list[str]) -> list[str]:
+        """Changed test files and the helpers they need, so the red check fails for the right reason."""
+        patterns = [p.strip() for p in setting(self.conf, "test_pattern").split(",") if p.strip()]
+        changed = self.git("diff", "--name-only", "--diff-filter=AM", f"{self.state['base_sha']}...HEAD").stdout
+        copies: list[str] = []
+        for rel in changed.splitlines():
+            path = Path(rel)
+            if not rel or rel.startswith(".agents/plans/"):
+                continue
+            if (any(fnmatch.fnmatch(path.name, p) for p in patterns) or "tests" in path.parts
+                    or "test" in path.parts or path.name == "conftest.py"):
+                copies.append(rel)
+        for rel in tests:
+            if rel not in copies:
+                copies.append(rel)
+        return copies
+
+    def red_check(self, tests: list[str]) -> bool:
+        """True when the new tests fail on the base code (copied into a throwaway worktree of the base)."""
+        base_wt = self.dir / "red-check"
+        if base_wt.exists():
+            git(self.project, "worktree", "remove", "--force", str(base_wt))
+        git(self.project, "worktree", "add", "-q", "--detach", str(base_wt), self.state["base_sha"])
+        try:
+            for rel_path in self.red_check_copies(tests):
+                source = self.wt / rel_path
+                if not source.exists():
+                    continue
+                dest = base_wt / rel_path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(source, dest)
+            root = python_path(self.conf, "").rstrip("/")
+            command = fill_test_command(self.conf["test_files"], tests, self.conf)
+            cwd = base_wt / root if root else base_wt
+            result = self.sh(command, cwd=cwd)
+            self.event(stage="red-check", files=tests, exit=result.returncode)
+            output = result.stdout + result.stderr
+            (self.dir / "red-check.log").write_text(f"$ {command}\nexit {result.returncode}\n\n{output}")
+            if not tests_executed(result):
+                raise DeliveryError(
+                    "red check could not run the tests (the command failed before the tests reported a result). "
+                    f"See {self.dir / 'red-check.log'}"
+                )
+            return result.returncode != 0
+        finally:
+            git(self.project, "worktree", "remove", "--force", str(base_wt))
+
+    def stage_review(self) -> None:
+        cycle = self.state.get("review_cycles", 0) + 1
+        self.state["review_cycles"] = cycle
+        diff = self.git("diff", f"{self.state['base_sha']}...HEAD").stdout
+        if len(diff) > DIFF_LIMIT:
+            diff = diff[:DIFF_LIMIT] + "\n... (diff truncated: read the changed files directly)"
+        checks = "\n".join(f"- {k}: {v}" for k, v in self.state.get("checks", {}).items()) or "- none"
+        prompt = render_prompt("review", name=self.name, task=self.state["task"], plan=self.plan_text(),
+                               checks=checks, base=self.state["base_ref"], diff=diff,
+                               review_skill=(KIT / "skills" / "review-pr" / "SKILL.md").read_text())
+        output = self.call(f"review-{cycle}", "review", prompt)
+        verdict = last_line_value(output, "VERDICT") or "NEEDS_HUMAN"
+        self.state["review"] = {"verdict": verdict, "text": output.strip(), "cycle": cycle}
+        decisions = markdown_section(output, "Human decisions")
+        if decisions:
+            self.state["human_decisions"] = decisions
+        should_fix = markdown_section(output, "Should fix")
+        if (verdict == "PASS" and should_fix and setting(self.conf, "review_polish") == "on"
+                and not self.state.get("polished") and cycle < int(setting(self.conf, "max_review_cycles"))):
+            self.state["polished"] = True
+            self.give_feedback(
+                "The reviewer approved the change and left these should-fix remarks. Fix the ones that are cheap and "
+                "safe without changing behavior; for any you leave, say why in your final message:\n\n" + should_fix,
+                count=False,
+            )
+        elif verdict == "PASS":
+            self.set_status("shipping")
+        elif verdict == "FAIL" and cycle < int(setting(self.conf, "max_review_cycles")):
+            self.give_feedback(f"The reviewer asked for changes (cycle {cycle}):\n\n{output.strip()}")
+        else:
+            reason = "the reviewer asked for a human" if verdict == "NEEDS_HUMAN" else f"review still failing after {cycle} cycles"
+            self.state["needs_human"] = reason
+            self.set_status("shipping")
+
+    def stage_ship(self) -> None:
+        remote, base = self.state.get("remote"), self.state["base"]
+        self.git("fetch", "-q", remote, base) if remote else None
+        if remote and self.git("rev-parse", "-q", "--verify", f"{remote}/{base}").returncode == 0:
+            before = self.git("rev-parse", "HEAD").stdout.strip()
+            merged = self.git("merge", "--no-edit", "-q", f"{remote}/{base}")
+            if merged.returncode != 0:
+                self.git("merge", "--abort")
+                self.set_status("needs-human", f"conflicts with {remote}/{base}: merge it into {self.state['branch']} by hand, then `factory go {self.name}`")
+                return
+            if self.git("rev-parse", "HEAD").stdout.strip() != before:
+                gate = self.run_gates()
+                if gate:
+                    self.give_feedback(f"After merging {remote}/{base} into your branch the checks fail:\n\n{gate}")
+                    return
+        body = self.dir / "pr-body.md"
+        body.write_text(self.pr_body())  # also without a PR: the human may open one by hand
+        if not remote or setting(self.conf, "pr") != "on":
+            self.set_status("done", f"branch {self.state['branch']} is ready in {self.wt.relative_to(self.project)} "
+                                    f"(no PR: pr = off or no remote; title and body in {body.relative_to(self.project)})")
+            return
+        pushed = self.git("push", "-q", "-u", remote, self.state["branch"])
+        if pushed.returncode != 0:
+            self.set_status("needs-human", f"push refused: {tail(pushed.stderr, 5)}")
+            return
+        self.state["head_sha"] = self.git("rev-parse", "HEAD").stdout.strip()
+        url = self.state.get("pr_url", "")
+        if not url:
+            created = gh(self.wt, "pr", "create", "--base", base, "--head", self.state["branch"], "--title", self.pr_title(), "--body-file", str(body))
+            if created.returncode != 0:
+                self.set_status("needs-human", f"gh pr create failed: {tail(created.stderr, 5)}")
+                return
+            url = created.stdout.strip().splitlines()[-1] if created.stdout.strip() else self.state["branch"]
+            self.state["pr_url"] = url
+        else:
+            gh(self.wt, "pr", "edit", url, "--body-file", str(body))
+        review = self.state.get("review")
+        if review and review.get("posted") != review["cycle"]:
+            comment = self.dir / "review-comment.md"
+            comment.write_text(f"## Automated review (cycle {review['cycle']}): {review['verdict']}\n\n{review['text']}\n")
+            gh(self.wt, "pr", "comment", url, "--body-file", str(comment))
+            review["posted"] = review["cycle"]
+        self.save()
+        if setting(self.conf, "automerge") == "dev":
+            self.try_automerge(url)
+        else:
+            self.set_status("pr-open", url)
+
+    def automerge_blockers(self) -> list[str]:
+        blockers = []
+        integration = self.conf.get("integration_branch", "")
+        main_branch = self.conf.get("main_branch") or "main"
+        if not integration or integration == main_branch or self.state["base"] != integration:
+            blockers.append("the factory only merges into the integration branch, never into the main branch")
+        if self.state.get("needs_human"):
+            blockers.append(self.state["needs_human"])
+        if setting(self.conf, "review") == "on" and self.state.get("review", {}).get("verdict") != "PASS":
+            blockers.append("the review did not pass")
+        if self.state.get("plan_risk") == "high":
+            blockers.append("the plan is high risk")
+        risky = [p.strip() for p in setting(self.conf, "risky_paths").split(",") if p.strip()]
+        touched = sorted({f for f in self.state.get("files", []) for p in risky if fnmatch.fnmatch(f, p)})
+        if touched:
+            blockers.append(f"it touches risky_paths: {', '.join(touched[:5])}")
+        earned, lines = trust_status(self.project, self.conf)
+        if not earned:
+            blockers.append("trust not earned yet (" + "; ".join(lines[1:]) + ")")
+        return blockers
+
+    def try_automerge(self, url: str) -> None:
+        blockers = self.automerge_blockers()
+        if blockers:
+            self.state["automerge"] = "not merged: " + "; ".join(blockers)
+            self.set_status("pr-open", url)
+            return
+        if setting(self.conf, "ci_wait") == "on":
+            try:
+                ci = gh(self.wt, "pr", "checks", url, "--watch", "--fail-fast", timeout=int(setting(self.conf, "ci_timeout")))
+                ci_output, ci_code = ci.stdout + ci.stderr, ci.returncode
+            except subprocess.TimeoutExpired:
+                ci_output, ci_code = "timeout", 124
+            self.event(stage="ci", exit=ci_code)
+            if "no checks reported" in ci_output:
+                self.state["automerge"] = "not merged: the PR has no CI checks, and the factory does not merge unchecked code"
+                self.set_status("pr-open", url)
+                return
+            if ci_code != 0:
+                self.give_feedback(f"CI failed on the pull request. Fix the cause:\n\n```\n{tail(ci_output, 60)}\n```")
+                return
+            self.state.setdefault("checks", {})["ci"] = "passed"
+        target = gh(self.wt, "pr", "view", url, "--json", "baseRefName", "-q", ".baseRefName").stdout.strip()
+        if target != self.conf.get("integration_branch"):
+            self.state["automerge"] = f"not merged: GitHub reports base {target!r}, not the integration branch"
+            self.set_status("pr-open", url)
+            return
+        merged = gh(self.wt, "pr", "merge", url, f"--{setting(self.conf, 'merge_method')}")
+        if merged.returncode != 0:
+            self.state["automerge"] = f"merge failed: {tail(merged.stderr, 3)}"
+            self.set_status("pr-open", url)
+            return
+        self.state["automerge"] = "merged by the factory (trust gate open)"
+        self.set_status("merged", url)
+        git(self.project, "worktree", "remove", "--force", str(self.wt))
+
+    def pr_title(self) -> str:
+        subjects = [s for s in self.git("log", "--format=%s", f"{self.state['base_sha']}..HEAD").stdout.splitlines()
+                    if s and not s.startswith(("docs(" + self.name, "Merge "))]
+        if self.state.get("ticket") and len(subjects) != 1:
+            summary = shorten(self.state["task"].splitlines()[0].split(":", 1)[-1].strip().rstrip(".").lower(), 60)
+            return self.factory_message(f"{self.state.get('ticket_type', 'feat')}: {summary}")
+        # Several commits: the first feat or fix names the change (the rest are tests, docs and fixes on top).
+        main = next((s for s in subjects[::-1] if re.match(r"(feat|fix)(\(|!|:)", s)), None)
+        if main or subjects:
+            return main or subjects[-1]
+        return f"feat: {shorten(self.state['task'].splitlines()[0].strip().rstrip('.').lower(), 60)}"
+
+    def pr_body(self) -> str:
+        subjects = self.git("log", "--reverse", "--format=- %s", f"{self.state['base_sha']}..HEAD").stdout.strip()
+        checks = "\n".join(f"- **{k}**: {v}" for k, v in self.state.get("checks", {}).items())
+        review = self.state.get("review")
+        parts = []
+        if self.state.get("needs_human"):
+            parts.append(f"> **Needs a human:** {self.state['needs_human']}. Read the review comment before merging.\n")
+        if self.state.get("human_decisions"):
+            parts += ["## Needs a human decision", "", self.state["human_decisions"], ""]
+        parts += [
+            "## Why", "", re.sub(r"^(#{1,5}) ", r"\1# ", self.state["task"].strip(), flags=re.MULTILINE), "",
+            "## What changes", "", subjects or "-", "",
+            f"Plan: size {self.state.get('plan_size', '?')} · risk {self.state.get('plan_risk', '?')}"
+            + (f" ({self.state['risk_reason']})" if self.state.get("risk_reason") else ""), "",
+            *(["<details><summary>Delivery plan</summary>", "", self.plan_text().strip(), "", "</details>", ""]
+              if setting(self.conf, "plan_in_repo") != "on" and self.plan_text() else []),
+            "## How it was verified", "", checks or "-",
+        ]
+        if review:
+            parts.append(f"- **review**: {review['verdict']} after {review['cycle']} cycle(s), full text in the PR comments")
+        if self.state.get("not_verified"):
+            parts += ["", "**Not verified automatically** (run these before merging):", "",
+                      *[f"- {n}" for n in self.state["not_verified"]]]
+        files = self.state.get("files", [])
+        overlaps = self.overlaps(files)
+        if overlaps:
+            parts += ["", "## Overlaps with other work in progress", "", *overlaps]
+        parts += ["", "## Risk and rollback", "", "Revert this PR. Check the plan for migrations or manual steps."]
+        return "\n".join(parts) + "\n"
+
+    def overlaps(self, files: list[str]) -> list[str]:
+        lines = []
+        for other in sorted((self.project / RUN_DIR).glob("*/state.json")):
+            data = json.loads(other.read_text())
+            if data.get("name") == self.name or data.get("status") in {"failed", "done"}:
+                continue
+            shared = sorted(set(files) & set(data.get("files", [])))
+            if shared:
+                lines.append(f"- `{data['name']}` also changes: {', '.join(shared)}")
+        return lines
+
+    # ----------------------------------------------------------------- driver
+
+    def record(self) -> None:
+        acc = self.state.get("acceptance", {})
+        record = {
+            "project": project_key(self.project),
+            "feature": self.name,
+            "status": self.state["status"],
+            "risk": self.state.get("plan_risk"),
+            "first_pass": self.state.get("feedback_count", 0) == 0 and self.state["status"] in ("pr-open", "merged", "done"),
+            "feedback_count": self.state.get("feedback_count", 0),
+            "review_cycles": self.state.get("review_cycles", 0),
+            "review_verdict": self.state.get("review", {}).get("verdict"),
+            "acceptance_first_try": (self.state.get("acceptance_failures", 0) == 0) if acc.get("status") == "sealed" else None,
+            "cost_usd": self.state.get("cost_usd", 0),
+            "minutes": round(self.state.get("agent_seconds", 0) / 60, 1),
+            "created": self.state.get("created"),
+            "finished": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        (self.dir / "record.json").write_text(json.dumps(record, indent=2) + "\n")
+        append_jsonl(factory_home() / "telemetry" / "deliveries.jsonl", record)
+
+    def run(self) -> int:
+        stages = {
+            "ticket": self.stage_ticket,
+            "planning": self.stage_plan,
+            "acceptance": self.stage_acceptance,
+            "implementing": self.stage_implement,
+            "verifying": self.stage_verify,
+            "reviewing": self.stage_review,
+            "shipping": self.stage_ship,
+        }
+        try:
+            while self.state["status"] in stages:
+                stages[self.state["status"]]()
+        except OverBudget as exc:
+            self.set_status("over-budget", f"{exc}. Raise the budget in factory.conf or wait, then `factory go {self.name}`")
+        except NeedsHuman as exc:
+            self.set_status("needs-human", str(exc))
+        except DeliveryError as exc:
+            self.set_status("failed", str(exc))
+        status = self.state["status"]
+        if status in FINISHED:
+            self.record()
+        if self.state.get("automerge"):
+            say(f"automerge: {self.state['automerge']}")
+        say(f"\n{self.name}: {status}" + (f" · {self.state.get('reason')}" if self.state.get("reason") and status != "pr-open" else ""))
+        if self.state.get("pr_url"):
+            say(f"PR: {self.state['pr_url']}")
+        return {"pr-open": 0, "done": 0, "merged": 0, "plan-review": 2, "needs-human": 2, "over-budget": 2}.get(status, 1)
+
+
+def gh(cwd: Path, *args: str, timeout: int | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["gh", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+
+
+def render_prompt(template: str, **values: str) -> str:
+    text = (KIT / "prompts" / f"{template}.md").read_text()
+    for key, value in values.items():
+        text = text.replace("{" + key + "}", value)
+    return text
+
+
+def project_root(path: str) -> Path:
+    project = Path(path).resolve()
+    if not (project / "factory.conf").exists():
+        raise SystemExit(f"{project} has no factory.conf: run `factory init` first")
+    return project
+
+
+def cmd_go(args: argparse.Namespace) -> int:
+    project = project_root(args.path)
+    ticket = (args.ticket or "").strip().upper()
+    if ticket and not TICKET_KEY.match(ticket):
+        raise SystemExit(f"--ticket {args.ticket!r}: expected a key such as TMF3-1127")
+    name = args.name or ticket.lower() or (f"issue-{args.issue}" if args.issue else "")
+    if not name:
+        raise SystemExit("factory go NAME --prompt ... | factory go --ticket KEY | factory go --issue N")
+    delivery = Delivery(project, name)
+    delivery.lock()
+    if not delivery.state and ticket:
+        if not NAME_RE.match(name):
+            raise SystemExit("the name must be lowercase letters, digits and dashes, e.g. add-login")
+        delivery.state = {"name": name, "ticket": ticket, "status": "ticket", "attempts": {},
+                          "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        delivery.save()
+    elif not delivery.state and args.issue:
+        issue = gh(project, "issue", "view", str(args.issue), "--json", "number,title,body,labels,url")
+        if issue.returncode != 0:
+            say(f"factory go: gh issue view {args.issue} failed: {tail(issue.stderr, 5)}")
+            return 1
+        data = json.loads(issue.stdout)
+        labels = {label["name"].lower() for label in data.get("labels", [])}
+        delivery.state = {
+            "name": name, "ticket": f"#{data['number']}", "attempts": {},
+            "ticket_type": "fix" if labels & {"bug", "security", "fix"} else "feat",
+            "ticket_slug": "-".join(re.findall(r"[a-z0-9]+", data["title"].lower())[:5]) or name,
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        task = f"#{data['number']}: {data['title']}\n\n{data.get('body') or ''}\n\nIssue: {data.get('url', '')}\n"
+        try:
+            delivery.start(task)
+        except DeliveryError as exc:
+            say(f"factory go: {exc}")
+            return 1
+    elif not delivery.state:
+        task = args.prompt or (Path(args.task_file).read_text() if args.task_file else "")
+        if not task.strip():
+            raise SystemExit("a new feature needs --prompt, --task-file or --ticket")
+        try:
+            delivery.start(task)
+        except DeliveryError as exc:
+            say(f"factory go: {exc}")
+            return 1
+    elif delivery.state["status"] in FINISHED:
+        say(f"{args.name} is {delivery.state['status']}. Nothing to do.")
+        return 0
+    elif delivery.state["status"] in ("needs-human", "over-budget"):
+        delivery.state["status"] = delivery.state.pop("resume", "implementing")
+    say(f"factory go {name}")
+    return delivery.run()
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    project = project_root(args.path)
+    delivery = Delivery(project, args.name)
+    delivery.lock()
+    if delivery.state.get("status") != "plan-review":
+        say(f"{args.name} is not waiting for plan approval (status: {delivery.state.get('status', 'unknown')}).")
+        return 1
+    delivery.state["approved"] = True
+    delivery.set_status("acceptance", "plan approved")
+    return delivery.run() if args.run else 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    project = project_root(args.path)
+    if args.name:
+        path = project / RUN_DIR / args.name / "state.json"
+        if not path.exists():
+            raise SystemExit(f"No delivery named {args.name}. See: factory status")
+        s = json.loads(path.read_text())
+        say(f"{s['name']}: {s['status']}" + (f" · {s['reason']}" if s.get("reason") else ""))
+        for key, label in (("branch", "branch"), ("stage", "stage"), ("plan_risk", "risk"), ("pr_url", "PR")):
+            if s.get(key):
+                say(f"  {label:<8} {s[key]}")
+        say(f"  {'cost':<8} ${s.get('cost_usd', 0):.2f} · {round(s.get('agent_seconds', 0) / 60)} min of agent time")
+        say(f"  {'run dir':<8} {path.parent.relative_to(project)}")
+        return 0
+    runs = sorted((project / RUN_DIR).glob("*/state.json"))
+    if not runs:
+        say("No deliveries yet. Start one with: factory go NAME --prompt \"...\"")
+        return 0
+    for path in runs:
+        s = json.loads(path.read_text())
+        cost = f"${s.get('cost_usd', 0):.2f}" if s.get("cost_usd") else "-"
+        detail = s.get("pr_url") or s.get("reason", "")
+        say(f"  {s['name']:<28} {s['status']:<13} {cost:>7}  {round(s.get('agent_seconds', 0) / 60)} min  {detail[:90]}")
+    return 0
+
+
+def cmd_acceptance(args: argparse.Namespace) -> int:
+    project = project_root(args.path)
+    if args.action == "list":
+        for path in sorted((project / RUN_DIR).glob("*/state.json")):
+            data = json.loads(path.read_text())
+            acc = data.get("acceptance", {})
+            if acc:
+                say(f"  {data['name']:<28} {acc.get('status', '-'):<8} {len(acc.get('tests', []))} test file(s)  {data['status']}")
+        return 0
+    if not args.name:
+        raise SystemExit("factory acceptance show|drop NAME")
+    delivery = Delivery(project, args.name)
+    acc = delivery.state.get("acceptance", {})
+    if args.action == "show":
+        say(f"store: {delivery.acceptance_store}\n")
+        say(acc.get("contract") or "(no contract)")
+        for rel in acc.get("files", []):
+            say(f"\n--- {rel}\n{(delivery.acceptance_store / rel).read_text()}")
+        return 0
+    if args.action == "drop":
+        if delivery.acceptance_store.exists():
+            shutil.rmtree(delivery.acceptance_store)
+        delivery.state["acceptance"] = {"status": "dropped"}
+        delivery.state.setdefault("checks", {})["acceptance"] = "dropped by a human"
+        delivery.save()
+        say(f"  dropped the sealed suite of {args.name}. Resume with `factory go {args.name}`.")
+        return 0
+    return 1
+
+
+def cmd_trust(args: argparse.Namespace) -> int:
+    project = project_root(args.path)
+    conf = read_conf(project)
+    earned, lines = trust_status(project, conf)
+    say(f"automerge = {setting(conf, 'automerge')} · trust {'EARNED' if earned else 'not earned'}")
+    for line in lines:
+        say(f"  {line}")
+    return 0 if earned else 1
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    if args.all:
+        records = read_jsonl(factory_home() / "telemetry" / "deliveries.jsonl")
+        latest: dict[tuple, dict] = {}
+        for r in records:
+            latest[(r["project"], r["feature"])] = r
+        records = list(latest.values())
+    else:
+        records = delivery_records(project_root(args.path))
+    if args.days:
+        since = time.strftime("%Y-%m-%d", time.localtime(time.time() - args.days * 86400))
+        records = [r for r in records if r.get("finished", "") >= since]
+    if not records:
+        say("No finished deliveries yet.")
+        return 0
+    by_project: dict[str, list[dict]] = {}
+    for r in records:
+        by_project.setdefault(r["project"], []).append(r)
+    for name, rows in sorted(by_project.items()):
+        n = len(rows)
+        shipped = [r for r in rows if r["status"] in ("pr-open", "merged", "done")]
+        statuses = ", ".join(f"{s} {sum(1 for r in rows if r['status'] == s)}" for s in sorted({r["status"] for r in rows}))
+        accepted = [r for r in rows if r.get("acceptance_first_try") is not None]
+        say(f"{name}: {n} deliveries ({statuses})")
+        say(f"  first-pass rate        {sum(1 for r in rows if r.get('first_pass')) / n:.0%}")
+        say(f"  review passed 1st time {sum(1 for r in rows if r.get('review_verdict') == 'PASS' and r.get('review_cycles') == 1) / n:.0%}")
+        if accepted:
+            say(f"  acceptance 1st try     {sum(1 for r in accepted if r['acceptance_first_try']) / len(accepted):.0%} of {len(accepted)}")
+        if shipped:
+            say(f"  per shipped delivery   ${sum(r.get('cost_usd', 0) for r in shipped) / len(shipped):.2f} · "
+                f"{sum(r.get('minutes', 0) for r in shipped) / len(shipped):.0f} agent min")
+        say(f"  total                  ${sum(r.get('cost_usd', 0) for r in rows):.2f}")
+    return 0
+
+
+DEMO_TASK_HINTS = """
+Try next (from {project}):
+  factory status                          the delivery, its cost and minutes
+  less .factory/runs/demo-1/pr-body.md    the PR the factory would open
+  ls .factory/runs/demo-1/                every prompt, agent log and event
+  git log --oneline origin/{branch}       the commits, with the ticket key
+Other scenarios (prefix the command with the variable):
+  FAKE_IMPL=broken factory go --ticket DEMO-2      failing checks go back to the implementer
+  FAKE_IMPL=vacuous factory go --ticket DEMO-3     tests that prove nothing are refused
+  FAKE_MUL_BUG=1 factory go --ticket DEMO-4        sealed acceptance answers with symptoms only
+  FAKE_RISK=high factory go --ticket DEMO-5        the plan waits for `factory approve demo-5 --run`
+  FAKE_TICKET=unclear factory go --ticket DEMO-6   an unclear ticket stops before any code
+  FAKE_SHOULD_FIX=1 FAKE_HUMAN="Negative numbers now fail" factory go --ticket DEMO-7
+Run them with: export PATH={kit}/bin:{fakes}:$PATH FACTORY_HOME={home} FAKE_STATE={state} FAKE_GH_LOG={gh}
+"""
+
+
+def cmd_demo(args: argparse.Namespace) -> int:
+    """A toy project with a local remote and scripted agents: the whole flow, no tokens spent."""
+    import tempfile
+
+    base = Path(args.dir).expanduser().resolve() if args.dir else Path(tempfile.mkdtemp(prefix="factory-demo-"))
+    if base.exists() and any(base.iterdir()):
+        raise SystemExit(f"{base} is not empty")
+    project, remote, fakes = base / "app", base / "remote.git", KIT / "tests" / "fakes"
+    env = {**os.environ, "PATH": f"{fakes}{os.pathsep}{os.environ['PATH']}", "FACTORY_HOME": str(base / "factory-home"),
+           "FAKE_STATE": str(base / "fake-state"), "FAKE_GH_LOG": str(base / "gh.log")}
+    for key in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
+        env.setdefault(key, "Demo")
+    for key in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
+        env.setdefault(key, "demo@example.com")
+
+    def run(*cmd: str) -> subprocess.CompletedProcess:
+        return subprocess.run(cmd, cwd=project, env=env, capture_output=True, text=True)
+
+    project.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    for cmd in (["git", "init", "-q", "-b", "main"], ["git", "remote", "add", "origin", str(remote)]):
+        run(*cmd)
+    (project / "tests").mkdir()
+    (project / "tests" / "__init__.py").write_text("")
+    (project / "README.md").write_text("# demo app\n")
+    factory = [sys.executable, str(KIT / "bin" / "factory")]
+    run(*factory, "init", "--stacks", "python", "--name", "demo")
+    conf = project / "factory.conf"
+    settings = {"stacks": "", "check": "python3 -m unittest discover -s tests -t . -q",
+                "test_files": "python3 -m unittest -q {files}", "runner_ticket": "fake-ticket",
+                "runner_plan": "fake-plan", "runner_implement": "fake-implement", "runner_review": "fake-review",
+                "runner_acceptance": "fake-accept"}
+    text = conf.read_text()
+    for key, value in settings.items():
+        text = "\n".join(l for l in text.splitlines() if not l.startswith(f"{key} =")) + f"\n{key} = {value}\n"
+    conf.write_text(text)
+    agent = f"{shlex.quote(sys.executable)} {shlex.quote(str(fakes / 'fake_agent.py'))}"
+    (project / ".factory" / "runners.conf").write_text("".join(
+        f"fake-{role} = {agent} {mode} {{prompt_file}}\n"
+        for role, mode in (("ticket", "ticket"), ("plan", "plan"), ("implement", "implement"),
+                           ("review", "review"), ("accept", "acceptance"))))
+    run(*factory, "sync")
+    for cmd in (["git", "add", "-A"], ["git", "commit", "-q", "-m", "chore: add factory setup"],
+                ["git", "push", "-q", "origin", "main"], ["git", "switch", "-q", "-c", "dev"]):
+        run(*cmd)
+    subprocess.run(["git", "-C", str(remote), "fetch", "-q", str(project), "dev:dev"], check=True)
+    run("git", "fetch", "-q", "origin")
+    say(f"Demo project: {project}\nRemote (stands in for GitHub): {remote}\n")
+    say("$ factory go --ticket DEMO-1   (scripted agents: no tokens)\n")
+    sys.stdout.flush()
+    result = subprocess.run([*factory, "go", "--ticket", "DEMO-1"], cwd=project, env=env)
+    branch = json.loads((project / RUN_DIR / "demo-1" / "state.json").read_text()).get("branch", "")
+    say(DEMO_TASK_HINTS.format(project=project, branch=branch, fakes=fakes, home=env["FACTORY_HOME"],
+                               state=env["FAKE_STATE"], gh=env["FAKE_GH_LOG"], kit=KIT))
+    return result.returncode
+
+
+def cmd_clean(args: argparse.Namespace) -> int:
+    project = project_root(args.path)
+    delivery = Delivery(project, args.name)
+    if delivery.wt.exists():
+        git(project, "worktree", "remove", "--force", str(delivery.wt))
+        say(f"  removed worktree {delivery.wt.relative_to(project)} (branch {delivery.state.get('branch')} kept)")
+    if args.forget and delivery.dir.exists():
+        shutil.rmtree(delivery.dir)
+        say(f"  removed run records {delivery.dir.relative_to(project)}")
+    return 0
+
+
+def cmd_runners(args: argparse.Namespace) -> int:
+    project = Path(args.path).resolve()
+    conf = read_conf(project)
+    for role in ("ticket", "plan", "acceptance", "implement", "review"):
+        runner = setting(conf, f"runner_{role}")
+        try:
+            command = runner_command(project, runner, setting(conf, f"model_{role}"), Path("PROMPT.md"))
+        except DeliveryError as exc:
+            command = f"ERROR: {exc}"
+        say(f"  {role:<10} {runner:<14} {command}")
+    return 0
+
+
+# --------------------------------------------------------------------------- machine install
+
+
+def cursor_agent(text: str) -> str:
+    """Claude subagent → Cursor subagent: model inherits, read-only when it cannot edit."""
+    match = re.match(r"\A---\n(.*?)\n---\n", text, re.DOTALL)
+    if not match:
+        return text
+    fields = dict(
+        line.split(":", 1) for line in match.group(1).splitlines() if ":" in line and not line.startswith(" ")
+    )
+    tools = fields.get("tools", "")
+    readonly = "Edit" not in tools and "Write" not in tools
+    head = [f"name:{fields['name']}", f"description:{fields['description']}", "model: inherit"]
+    if readonly:
+        head.append("readonly: true")
+    return "---\n" + "\n".join(head) + "\n---\n" + text[match.end():]
+
+
+def install_targets(home: Path) -> list[tuple[Path, Path | str]]:
+    """(destination, source path for a symlink or generated text)."""
+    targets: list[tuple[Path, Path | str]] = []
+    for skill in sorted(p for p in (KIT / "skills").iterdir() if (p / "SKILL.md").exists()):
+        targets.append((home / ".claude" / "skills" / skill.name, skill))
+        targets.append((home / ".agents" / "skills" / skill.name, skill))
+    for agent in sorted((KIT / "agents").glob("*.md")):
+        targets.append((home / ".claude" / "agents" / agent.name, agent))
+        targets.append((home / ".cursor" / "agents" / agent.name, cursor_agent(agent.read_text())))
+    return targets
+
+
+GENERATED_MARK = "<!-- generated by factory install -->\n"
+
+
+def owned_by_kit(dest: Path) -> bool:
+    if dest.is_symlink():
+        return str(Path(os.readlink(dest))).startswith(str(KIT))
+    return dest.is_file() and dest.read_text().endswith(GENERATED_MARK)
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    home = Path(args.home).expanduser()
+    conflicts: list[Path] = []
+    for dest, source in install_targets(home):
+        exists = dest.exists() or dest.is_symlink()
+        if exists and not owned_by_kit(dest):
+            if not (args.force and dest.is_symlink()):
+                conflicts.append(dest)
+                continue
+        if args.dry_run:
+            say(f"  would link {dest}")
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.is_symlink() or dest.is_file():
+            dest.unlink()
+        if isinstance(source, Path):
+            dest.symlink_to(source)
+        else:
+            dest.write_text(source + GENERATED_MARK)
+        say(f"  linked {dest}")
+    for c in conflicts:
+        target = f" -> {os.readlink(c)}" if c.is_symlink() else " (regular file or folder)"
+        say(f"  skip   {c}{target}")
+    if conflicts:
+        say("\nSkipped paths belong to something else. --force replaces symlinks only; move real files yourself.")
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    home = Path(args.home).expanduser()
+    for dest, _ in install_targets(home):
+        if (dest.exists() or dest.is_symlink()) and owned_by_kit(dest):
+            dest.unlink()
+            say(f"  removed {dest}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    require_python()
+    parser = argparse.ArgumentParser(prog="factory", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("install", help="link skills and subagents for Claude Code and Cursor")
+    p.add_argument("--force", action="store_true", help="replace symlinks that point elsewhere")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--home", default="~", help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser("uninstall", help="remove the links that point into this kit")
+    p.add_argument("--home", default="~", help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_uninstall)
+
+    p = sub.add_parser("init", help="apply the kit to a project")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--stacks", help=f"comma-separated: {', '.join(STACKS)}")
+    p.add_argument("--name")
+    p.add_argument("--python-root", help="folder with the Python code (default: detected, e.g. backend)")
+    p.add_argument("--git-init", action="store_true", help="run git init first if needed")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("sync", help="refresh managed files and AGENTS.md blocks")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--force", action="store_true", help="replace managed files you changed locally")
+    p.set_defaults(func=cmd_sync)
+
+    p = sub.add_parser("check", help="check the project setup")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--run", action="store_true", help="also run the project check command")
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("go", help="deliver a feature: worktree, plan, implement, verify, review, PR")
+    p.add_argument("name", nargs="?", help="short slug, e.g. add-login (branch feat/NAME); default: the ticket key")
+    p.add_argument("--ticket", help="a Jira key, e.g. TMF3-1127: an agent reads it and writes the task")
+    p.add_argument("--issue", type=int, help="a GitHub issue number of this repository (read with gh)")
+    p.add_argument("--prompt", help="the task")
+    p.add_argument("--task-file", help="a file with the task")
+    p.add_argument("--path", default=".")
+    p.set_defaults(func=cmd_go)
+
+    p = sub.add_parser("approve", help="approve a plan waiting in plan-review")
+    p.add_argument("name")
+    p.add_argument("--run", action="store_true", help="continue the delivery now")
+    p.add_argument("--path", default=".")
+    p.set_defaults(func=cmd_approve)
+
+    p = sub.add_parser("status", help="deliveries and their state; with NAME, the detail of one")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--path", default=".")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("clean", help="remove the worktree of a delivery (the branch is kept)")
+    p.add_argument("name")
+    p.add_argument("--forget", action="store_true", help="also delete its run records")
+    p.add_argument("--path", default=".")
+    p.set_defaults(func=cmd_clean)
+
+    p = sub.add_parser("acceptance", help="sealed acceptance suites: list | show NAME | drop NAME")
+    p.add_argument("action", choices=["list", "show", "drop"])
+    p.add_argument("name", nargs="?")
+    p.add_argument("--path", default=".")
+    p.set_defaults(func=cmd_acceptance)
+
+    p = sub.add_parser("trust", help="has this project earned automerge into the integration branch?")
+    p.add_argument("--path", default=".")
+    p.set_defaults(func=cmd_trust)
+
+    p = sub.add_parser("stats", help="cost, minutes, first-pass and acceptance rates of the deliveries")
+    p.add_argument("--path", default=".")
+    p.add_argument("--all", action="store_true", help="every project on this machine")
+    p.add_argument("--days", type=int, default=0)
+    p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("demo", help="try the whole flow on a toy project with scripted agents (no tokens)")
+    p.add_argument("dir", nargs="?", help="an empty folder (default: a new temporary one)")
+    p.set_defaults(func=cmd_demo)
+
+    p = sub.add_parser("runners", help="show the resolved runner commands")
+    p.add_argument("path", nargs="?", default=".")
+    p.set_defaults(func=cmd_runners)
+
+    p = sub.add_parser("prose", help="tokens the agent instructions cost per session")
+    p.add_argument("path", nargs="?", default=".")
+    p.set_defaults(func=cmd_prose)
+
+    p = sub.add_parser("version")
+    p.set_defaults(func=lambda _: say(VERSION) or 0)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Fake gh for the factory go tests: logs every call and answers the few commands the factory uses.
+#   FAKE_GH_CI = pass (default) | fail | none
+echo "$*" >> "${FAKE_GH_LOG:?}"
+case "$1 $2" in
+  "pr create") echo "https://github.com/example/app/pull/7" ;;
+  "pr checks")
+    case "${FAKE_GH_CI:-pass}" in
+      pass) echo "tests  pass  1m  https://ci/1" ;;
+      fail) echo "tests  fail  1m  https://ci/1"; echo "AssertionError in test_calc"; exit 1 ;;
+      none) echo "no checks reported on the 'feat/calculator' branch" >&2; exit 1 ;;
+    esac ;;
+  "pr view") echo "${FAKE_GH_BASE:-dev}" ;;
+  "issue view") echo '{"number": 42, "title": "Add a calculator", "labels": [{"name": "bug"}], "url": "https://github.com/example/app/issues/42", "body": "Users need it.\n\nAcceptance criteria:\n- add(2, 3) is 5\n- mul(0, 5) is 0"}' ;;
+  "pr merge") exit 0 ;;
+esac

@@ -420,6 +420,8 @@ FACTORY_TEST_PYTHON=<PATH_TO_PYTHON_WITH_PYTEST_AND_RUFF> python3 -m unittest di
 - Los tests de `factory go` usan agentes guionizados y un `gh` falso (`tests/fakes/`): no se gastan tokens.
 - Los commits siguen Conventional Commits. El repo usa `template/.githooks` como ruta de hooks, así que aquí también
   se rechazan las líneas de atribución de IA.
+- Los pull requests ejecutan [TestProctor](https://github.com/testproctor/testproctor) para que una suite en verde
+  no entre si los tests se han debilitado.
 
 ## Licencia
 

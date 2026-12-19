@@ -1,0 +1,24 @@
+name: testproctor
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: testproctor
+        uses: testproctor/testproctor/integrations/github-action@v0.2.0
+        with:
+          version: "0.2.0"
+          base: ${{ github.event.pull_request.base.sha }}
+          upload-sarif: false
+          fail-on-findings: true
